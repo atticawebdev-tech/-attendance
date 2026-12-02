@@ -7,12 +7,10 @@ import {
   Clock,
   Calendar,
   AlertCircle,
-  Building,
   MapPin,
   RotateCcw,
   Plus,
   ArrowLeftRight,
-  Phone,
   Sparkles,
 } from 'lucide-react';
 import { Attendance, AttendanceStatus } from '@/types/attendance';
@@ -87,6 +85,119 @@ function getInitials(name: string) {
     .toUpperCase();
 }
 
+function getRoleBadgeInfo(record: Attendance) {
+  if (record.role === 'Assistant Branch Manager' || record.department === 'ABM') {
+    return {
+      label: 'ABM',
+      className: 'bg-indigo-50 text-indigo-700 border border-indigo-200',
+    };
+  }
+  if (
+    record.role === 'Branch Manager' ||
+    record.department === 'BM' ||
+    (!record.department && !record.role)
+  ) {
+    return {
+      label: 'BM',
+      className: 'bg-blue-50 text-blue-700 border border-blue-200',
+    };
+  }
+  return {
+    label: record.department || record.role || 'Staff',
+    className: 'bg-purple-50 text-purple-700 border border-purple-200',
+  };
+}
+
+function isAutoRelieverNote(notes?: string): boolean {
+  if (!notes) return false;
+  return (
+    notes.includes('Replaced by Reliever') ||
+    notes.includes('Reliever assigned covering') ||
+    notes.includes('Covered by Reliever') ||
+    notes.includes('Deputed from ') ||
+    notes.includes('covering for ') ||
+    notes.includes('inter-branch support')
+  );
+}
+
+function RelieverPill({
+  record,
+  onReplace,
+}: {
+  record: Attendance;
+  onReplace?: (record: Attendance) => void;
+}) {
+  if (!record.isReliever && !record.relieverName) return null;
+
+  const isClickable = Boolean(onReplace);
+  if (record.isReliever) {
+    return (
+      <button
+        type="button"
+        disabled={!isClickable}
+        onClick={() => onReplace?.(record)}
+        title={isClickable ? 'Click to change reliever assignment' : undefined}
+        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-700 border border-purple-200 ${
+          isClickable ? 'hover:bg-purple-200/70 active:scale-95 transition-all cursor-pointer' : ''
+        }`}
+      >
+        <ArrowLeftRight className="w-2.5 h-2.5" />
+        <span>Reliever</span>
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      disabled={!isClickable}
+      onClick={() => onReplace?.(record)}
+      title={isClickable ? 'Click to change reliever' : undefined}
+      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200 ${
+        isClickable ? 'hover:bg-emerald-200/70 active:scale-95 transition-all cursor-pointer' : ''
+      }`}
+    >
+      <ArrowLeftRight className="w-2.5 h-2.5" />
+      <span>Covered by {record.relieverName}</span>
+    </button>
+  );
+}
+
+function RelieverSubtitle({
+  record,
+  relieverInfo,
+}: {
+  record: Attendance;
+  relieverInfo: ReturnType<typeof extractRelieverInfo>;
+}) {
+  if (record.isReliever) {
+    return (
+      <p className="text-xs text-purple-700/90 font-medium truncate mt-0.5">
+        Covering {relieverInfo.coveringFor || 'Absent Staff'}
+        {relieverInfo.fromBranch ? ` • From ${relieverInfo.fromBranch}` : ''}
+      </p>
+    );
+  }
+
+  if (record.relieverName) {
+    return relieverInfo.fromBranch ? (
+      <p className="text-xs text-emerald-700/90 font-medium truncate mt-0.5">
+        Reliever from {relieverInfo.fromBranch}
+      </p>
+    ) : null;
+  }
+
+  if (record.notes && !isAutoRelieverNote(record.notes)) {
+    return (
+      <p className="text-xs text-slate-500 italic max-w-sm truncate mt-0.5" title={record.notes}>
+        {record.notes}
+      </p>
+    );
+  }
+
+  return null;
+}
+
 function StatusBadge({ status }: { status: AttendanceStatus }) {
   switch (status) {
     case 'Present':
@@ -144,14 +255,16 @@ export default function AttendanceTable({
   onInitializeRoster,
   activeDate,
 }: AttendanceTableProps) {
-  // Guarantee strictly 1 record per employee per date (no duplicate names on the same day)
+  // Guarantee strictly 1 record per employee per date (preferring employeeId so same-name staff at different branches stay distinct)
   const uniqueRecords = React.useMemo(() => {
     const personDateMap = new Map<string, Attendance>();
 
     records.forEach((record) => {
       const nameKey = (record.name || record.employeeName || '').toLowerCase().trim();
+      const branchKey = (record.branch || '').toLowerCase().trim();
+      const idKey = (record.employeeId || '').toLowerCase().trim();
       const dateKey = record.date || '';
-      const personKey = `${nameKey}_${dateKey}`;
+      const personKey = `${idKey || `${nameKey}_${branchKey}`}_${dateKey}`;
 
       const existing = personDateMap.get(personKey);
       if (!existing) {
@@ -166,6 +279,13 @@ export default function AttendanceTable({
 
     return Array.from(personDateMap.values());
   }, [records]);
+
+  const [showAll, setShowAll] = React.useState(false);
+
+  const visibleRecords = React.useMemo(
+    () => (showAll ? uniqueRecords : uniqueRecords.slice(0, 10)),
+    [uniqueRecords, showAll]
+  );
   // Skeleton loading view
   if (isLoading) {
     return (
@@ -252,14 +372,14 @@ export default function AttendanceTable({
     <div className="bg-white rounded-2xl sm:rounded-xl border border-slate-200 shadow-xs overflow-hidden">
       {/* Mobile App-Style Card List */}
       <div className="md:hidden divide-y divide-slate-100">
-        {uniqueRecords.map((record) => {
+        {visibleRecords.map((record) => {
           const displayName = record.name || record.employeeName || 'Unknown Employee';
           const avatarStyle = getAvatarColor(displayName);
           const initials = getInitials(displayName);
           const displayCheckIn = formatToDisplayTime(record.checkIn);
           const displayCheckOut = formatToDisplayTime(record.checkOut);
           const relieverInfo = extractRelieverInfo(record);
-          const isABM = record.role === 'Assistant Branch Manager' || record.department === 'ABM';
+          const roleBadge = getRoleBadgeInfo(record);
 
           return (
             <div key={record.id} className="p-3.5 space-y-2.5 active:bg-slate-50/80 transition-colors">
@@ -277,14 +397,11 @@ export default function AttendanceTable({
                         {displayName}
                       </p>
                       <span
-                        className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-bold tracking-wide ${
-                          isABM
-                            ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-                            : 'bg-blue-50 text-blue-700 border border-blue-200'
-                        }`}
+                        className={`inline-flex items-center px-1.5 py-0.5 rounded-md text-[10px] font-bold tracking-wide ${roleBadge.className}`}
                       >
-                        {isABM ? 'ABM' : 'BM'}
+                        {roleBadge.label}
                       </span>
+                      <RelieverPill record={record} onReplace={onReplace} />
                     </div>
                     <div className="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5">
                       <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
@@ -298,38 +415,7 @@ export default function AttendanceTable({
                 </div>
               </div>
 
-              {/* Reliever / Notes Badges */}
-              {(record.isReliever || record.relieverName || relieverInfo.fromBranch) && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  {record.isReliever && (
-                    <span className="inline-flex items-center gap-1 font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-md">
-                      <ArrowLeftRight className="w-3 h-3 text-purple-500" />
-                      Covering: <strong className="font-bold">{relieverInfo.coveringFor || 'Absent Staff'}</strong>
-                    </span>
-                  )}
-                  {record.relieverName && (
-                    <span className="inline-flex items-center gap-1 font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
-                      <ArrowLeftRight className="w-3 h-3 text-emerald-600" />
-                      Reliever: <strong className="font-bold">{relieverInfo.relieverName}</strong>
-                    </span>
-                  )}
-                  {relieverInfo.fromBranch && (
-                    <span className="inline-flex items-center gap-1 text-slate-700 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md">
-                      <MapPin className="w-3 h-3 text-slate-400" />
-                      From: {relieverInfo.fromBranch}
-                    </span>
-                  )}
-                </div>
-              )}
-
-              {record.notes &&
-                !record.notes.includes('Replaced by Reliever') &&
-                !record.notes.includes('Reliever assigned covering') &&
-                !record.notes.includes('Covered by Reliever') && (
-                  <p className="text-xs text-slate-500 italic truncate" title={record.notes}>
-                    {record.notes}
-                  </p>
-                )}
+              <RelieverSubtitle record={record} relieverInfo={relieverInfo} />
 
               {/* Bottom Info + Actions Row */}
               <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
@@ -397,7 +483,7 @@ export default function AttendanceTable({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 text-sm text-slate-700">
-            {uniqueRecords.map((record) => {
+            {visibleRecords.map((record) => {
               const displayName = record.name || record.employeeName || 'Unknown Employee';
               const avatarStyle = getAvatarColor(displayName);
               const initials = getInitials(displayName);
@@ -411,7 +497,7 @@ export default function AttendanceTable({
                   className="hover:bg-slate-50/70 transition-colors group"
                 >
                   {/* 1. Employee Name & ID */}
-                  <td className="py-3.5 px-4 sm:px-6">
+                  <td className="py-2.5 px-4 sm:px-6">
                     <div className="flex items-center gap-3">
                       <div
                         className={`w-9 h-9 rounded-full ${avatarStyle} flex items-center justify-center font-bold text-xs ring-2 ring-white shadow-xs shrink-0`}
@@ -423,66 +509,27 @@ export default function AttendanceTable({
                           <p className="font-semibold text-slate-900 truncate group-hover:text-blue-600 transition-colors">
                             {displayName}
                           </p>
-                          {record.isReliever && (
-                            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-purple-100 text-purple-700 border border-purple-200">
-                              Reliever
-                            </span>
-                          )}
-                          {record.relieverName && (
-                            <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">
-                              Covered by {record.relieverName}
-                            </span>
-                          )}
+                          <RelieverPill record={record} onReplace={onReplace} />
                         </div>
 
-                        {/* Full Reliever & Deputation Details */}
-                        {(record.isReliever || record.relieverName || relieverInfo.fromBranch) && (
-                          <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
-                            {record.isReliever && (
-                              <span className="inline-flex items-center gap-1 font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-2 py-0.5 rounded-md">
-                                <ArrowLeftRight className="w-3 h-3 text-purple-500" />
-                                Covering for: <strong className="font-bold">{relieverInfo.coveringFor || 'Absent Staff'}</strong>
-                              </span>
-                            )}
-                            {record.relieverName && (
-                              <span className="inline-flex items-center gap-1 font-semibold text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md">
-                                <ArrowLeftRight className="w-3 h-3 text-emerald-600" />
-                                Reliever: <strong className="font-bold">{relieverInfo.relieverName}</strong>
-                              </span>
-                            )}
-                            {relieverInfo.fromBranch && (
-                              <span className="inline-flex items-center gap-1 text-slate-700 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md">
-                                <MapPin className="w-3 h-3 text-slate-400" />
-                                Deputed from: {relieverInfo.fromBranch}
-                              </span>
-                            )}
-                          </div>
-                        )}
-
-                        {record.notes &&
-                          !record.notes.includes('Replaced by Reliever') &&
-                          !record.notes.includes('Reliever assigned covering') &&
-                          !record.notes.includes('Covered by Reliever') && (
-                            <p className="text-xs text-slate-500 italic max-w-sm truncate mt-0.5" title={record.notes}>
-                              {record.notes}
-                            </p>
-                          )}
+                        <RelieverSubtitle record={record} relieverInfo={relieverInfo} />
                       </div>
                     </div>
                   </td>
 
-                  {/* 2. Role / Designation (BM / ABM) */}
+                  {/* 2. Role / Designation */}
                   <td className="py-3 px-2 text-center whitespace-nowrap">
                     <div className="flex items-center justify-center">
-                      <span
-                        className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-bold tracking-wide ${
-                          record.role === 'Assistant Branch Manager' || record.department === 'ABM'
-                            ? 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-                            : 'bg-blue-50 text-blue-700 border border-blue-200'
-                        }`}
-                      >
-                        {record.role === 'Assistant Branch Manager' || record.department === 'ABM' ? 'ABM' : 'BM'}
-                      </span>
+                      {(() => {
+                        const roleBadge = getRoleBadgeInfo(record);
+                        return (
+                          <span
+                            className={`inline-flex items-center px-2.5 py-0.5 rounded-md text-xs font-bold tracking-wide ${roleBadge.className}`}
+                          >
+                            {roleBadge.label}
+                          </span>
+                        );
+                      })()}
                     </div>
                   </td>
 
@@ -566,26 +613,22 @@ export default function AttendanceTable({
         </table>
       </div>
 
-      {/* Table Footer */}
-      <div className="px-3.5 sm:px-6 py-3 border-t border-slate-100 bg-slate-50/50 flex flex-col sm:flex-row items-center justify-between text-xs text-slate-500 gap-2">
-        <span>Showing {uniqueRecords.length} records</span>
-        <div className="flex items-center justify-center flex-wrap gap-x-3.5 gap-y-1.5 sm:gap-4">
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-slate-400" /> Pending
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-emerald-500" /> Present
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-amber-500" /> Late
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-yellow-500" /> Half-Day
-          </span>
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-rose-500" /> Absent
-          </span>
-        </div>
+      {/* Clean Single-Action Table Footer */}
+      <div className="px-4 sm:px-6 py-3 border-t border-slate-100 bg-slate-50/50 flex items-center justify-between text-xs text-slate-500 gap-3">
+        <span>
+          Showing <strong className="text-slate-700">{visibleRecords.length}</strong> of{' '}
+          <strong className="text-slate-700">{uniqueRecords.length}</strong> records
+        </span>
+
+        {uniqueRecords.length > 10 && (
+          <button
+            type="button"
+            onClick={() => setShowAll((prev) => !prev)}
+            className="px-3 py-1.5 rounded-lg text-xs font-semibold text-blue-600 bg-blue-50 hover:bg-blue-100 border border-blue-200 transition-colors cursor-pointer"
+          >
+            {showAll ? 'Show Less' : `Show All (${uniqueRecords.length})`}
+          </button>
+        )}
       </div>
     </div>
   );

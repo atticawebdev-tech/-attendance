@@ -20,7 +20,7 @@ import AttendanceModal from '@/components/AttendanceModal';
 import DeleteConfirmation from '@/components/DeleteConfirmation';
 import ReplaceEmployeeModal from '@/components/ReplaceEmployeeModal';
 import ImportExcelModal from '@/components/ImportExcelModal';
-import { DEPARTMENTS, BRANCHES } from '@/lib/dummy-data';
+import { BRANCHES } from '@/lib/dummy-data';
 import {
   Attendance,
   AttendanceFiltersState,
@@ -51,34 +51,42 @@ export default function AttendanceDashboardPage() {
   const [todayStr, setTodayStr] = useState('2026-11-21');
   const [yesterdayStr, setYesterdayStr] = useState('2026-11-20');
 
-  // Defer client date evaluation to useEffect
-  useEffect(() => {
-    const d = new Date();
-    const year = d.getFullYear();
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const day = String(d.getDate()).padStart(2, '0');
-    const clientToday = `${year}-${month}-${day}`;
-
-    const yd = new Date();
-    yd.setDate(yd.getDate() - 1);
-    const yYear = yd.getFullYear();
-    const yMonth = String(yd.getMonth() + 1).padStart(2, '0');
-    const yDay = String(yd.getDate()).padStart(2, '0');
-    const clientYesterday = `${yYear}-${yMonth}-${yDay}`;
-
-    setTodayStr(clientToday);
-    setYesterdayStr(clientYesterday);
-    setFilters((prev) => (prev.date === '2026-11-21' ? { ...prev, date: clientToday } : prev));
-  }, []);
-
   // Filter state - default to today's date
   const [filters, setFilters] = useState<AttendanceFiltersState>({
     searchQuery: '',
     department: '',
     branch: '',
     status: '',
-    date: '2026-11-21',
+    dateFrom: '2026-11-21',
+    dateTo: '2026-11-21',
   });
+
+  // Defer client date evaluation to useEffect
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const d = new Date();
+      const year = d.getFullYear();
+      const month = String(d.getMonth() + 1).padStart(2, '0');
+      const day = String(d.getDate()).padStart(2, '0');
+      const clientToday = `${year}-${month}-${day}`;
+
+      const yd = new Date();
+      yd.setDate(yd.getDate() - 1);
+      const yYear = yd.getFullYear();
+      const yMonth = String(yd.getMonth() + 1).padStart(2, '0');
+      const yDay = String(yd.getDate()).padStart(2, '0');
+      const clientYesterday = `${yYear}-${yMonth}-${yDay}`;
+
+      setTodayStr(clientToday);
+      setYesterdayStr(clientYesterday);
+      setFilters((prev) =>
+        prev.dateFrom === '2026-11-21' && prev.dateTo === '2026-11-21'
+          ? { ...prev, dateFrom: clientToday, dateTo: clientToday }
+          : prev
+      );
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
 
   // Modal states
   const [isModalOpen, setIsModalOpen] = useState(false);
@@ -139,42 +147,155 @@ export default function AttendanceDashboardPage() {
     };
   }, [showToast]);
 
-  // Auto-populate all 62 employees for today if any are missing
+  // Note: Auto-roster population disabled so database only holds user-provided/imported records.
+  // Users can still click "Load Full Team Roster (62 Staff)" manually if desired.
+
+  // Custom roles & branches added by the user (persisted in localStorage)
+  const [customRolesList, setCustomRolesList] = useState<string[]>([]);
+  const [customBranchesList, setCustomBranchesList] = useState<string[]>([]);
+
   useEffect(() => {
-    if (!isLoading) {
-      const todayCount = records.filter((r) => r.date === todayStr).length;
-      if (todayCount < 60) {
-        attendanceService.ensureRosterForDate(todayStr).catch((err) => {
-          console.warn('Auto roster generation notice:', err);
-        });
+    const loadOptions = async () => {
+      try {
+        const res = await fetch('/api/options', { cache: 'no-store' });
+        if (res.ok) {
+          const data = (await res.json()) as { configured: boolean; roles: string[]; branches: string[] };
+          if (data.configured) {
+            setCustomRolesList(data.roles || []);
+            setCustomBranchesList(data.branches || []);
+            return;
+          }
+        }
+      } catch {
+        // Fallback to localStorage
       }
-    }
-  }, [isLoading, records, todayStr]);
-
-  // Reset unverified auto-generated records to Pending so Present Today starts at 0 until verified
-  useEffect(() => {
-    if (!isLoading && records.length > 0) {
-      const unverifiedPresentCount = records.filter(
-        (r) =>
-          r.date === todayStr &&
-          r.status === 'Present' &&
-          (r.name || '').toLowerCase() !== 'test' &&
-          !r.isReliever &&
-          r.notes?.includes('On-Duty regular hours')
-      ).length;
-
-      if (unverifiedPresentCount > 0) {
-        attendanceService.resetUnverifiedToPending(todayStr).catch((err) => {
-          console.warn('Auto reset unverified notice:', err);
-        });
+      try {
+        const savedRoles = localStorage.getItem('attendance_custom_roles');
+        if (savedRoles) setCustomRolesList(JSON.parse(savedRoles));
+        const savedBranches = localStorage.getItem('attendance_custom_branches');
+        if (savedBranches) setCustomBranchesList(JSON.parse(savedBranches));
+      } catch {
+        // Ignore storage errors
       }
-    }
-  }, [isLoading, records, todayStr]);
+    };
+    loadOptions();
+  }, []);
 
-  // Update KPI statistics automatically whenever records or target date changes
+  const handleAddCustomRole = useCallback((newRole: string) => {
+    const trimmed = newRole.trim();
+    if (!trimmed) return;
+    setCustomRolesList((prev) => {
+      if (prev.some((r) => r.toLowerCase() === trimmed.toLowerCase())) return prev;
+      const next = [...prev, trimmed];
+      try {
+        localStorage.setItem('attendance_custom_roles', JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+    fetch('/api/options', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'role', value: trimmed }),
+    }).catch(() => {});
+  }, []);
+
+  const handleAddCustomBranch = useCallback((newBranch: string) => {
+    const trimmed = newBranch.trim();
+    if (!trimmed) return;
+    setCustomBranchesList((prev) => {
+      if (prev.some((b) => b.toLowerCase() === trimmed.toLowerCase())) return prev;
+      const next = [...prev, trimmed];
+      try {
+        localStorage.setItem('attendance_custom_branches', JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+    fetch('/api/options', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'branch', value: trimmed }),
+    }).catch(() => {});
+  }, []);
+
+  const handleDeleteCustomRole = (roleToDelete: string) => {
+    setCustomRolesList((prev) => {
+      const next = prev.filter((r) => r.toLowerCase() !== roleToDelete.toLowerCase());
+      try {
+        localStorage.setItem('attendance_custom_roles', JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+    setFilters((prev) =>
+      prev.department.toLowerCase() === roleToDelete.toLowerCase()
+        ? { ...prev, department: '' }
+        : prev
+    );
+    fetch('/api/options', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'role', value: roleToDelete }),
+    }).catch(() => {});
+  };
+
+  const handleDeleteCustomBranch = (branchToDelete: string) => {
+    setCustomBranchesList((prev) => {
+      const next = prev.filter((b) => b.toLowerCase() !== branchToDelete.toLowerCase());
+      try {
+        localStorage.setItem('attendance_custom_branches', JSON.stringify(next));
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
+    setFilters((prev) =>
+      prev.branch.toLowerCase() === branchToDelete.toLowerCase()
+        ? { ...prev, branch: '' }
+        : prev
+    );
+    fetch('/api/options', {
+      method: 'DELETE',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type: 'branch', value: branchToDelete }),
+    }).catch(() => {});
+  };
+
+  // Update KPI statistics automatically whenever records or target date range changes
   const kpiStats = useMemo(() => {
-    return calculateAttendanceStats(records, filters.date || undefined);
-  }, [records, filters.date]);
+    return calculateAttendanceStats(
+      records,
+      filters.dateFrom || undefined,
+      filters.dateTo || undefined
+    );
+  }, [records, filters.dateFrom, filters.dateTo]);
+
+  // Dynamic roles list combining BM, ABM, custom saved roles, and roles from records
+  const availableRoles = useMemo(() => {
+    const standard = new Set(['BM', 'ABM', 'Branch Manager', 'Assistant Branch Manager']);
+    const customRoles = new Set<string>(customRolesList);
+    records.forEach((r) => {
+      const dept = (r.department || '').trim();
+      if (dept && !standard.has(dept)) {
+        customRoles.add(dept);
+      }
+    });
+    return ['BM', 'ABM', ...Array.from(customRoles).sort()];
+  }, [records, customRolesList]);
+
+  // Dynamic branches list combining default BRANCHES, custom saved branches, and branches from records
+  const availableBranches = useMemo(() => {
+    const set = new Set<string>([...BRANCHES, ...customBranchesList]);
+    records.forEach((r) => {
+      const br = (r.branch || '').trim();
+      if (br) set.add(br);
+    });
+    return Array.from(set);
+  }, [records, customBranchesList]);
 
   // Filter change handler
   const handleFilterChange = <K extends keyof AttendanceFiltersState>(
@@ -191,7 +312,8 @@ export default function AttendanceDashboardPage() {
       department: '',
       branch: '',
       status: '',
-      date: '',
+      dateFrom: '',
+      dateTo: '',
     });
     showToast('Filters reset to default view', 'info');
   };
@@ -204,13 +326,15 @@ export default function AttendanceDashboardPage() {
         const query = filters.searchQuery.toLowerCase().trim();
         const displayName = (record.name || record.employeeName || '').toLowerCase();
         const id = (record.employeeId || '').toLowerCase();
-        const email = (record.email || '').toLowerCase();
         const dept = (record.department || '').toLowerCase();
         const branch = (record.branch || '').toLowerCase();
-        if (
+        if (query.length === 1) {
+          if (!displayName.startsWith(query)) {
+            return false;
+          }
+        } else if (
           !displayName.includes(query) &&
           !id.includes(query) &&
-          !email.includes(query) &&
           !dept.includes(query) &&
           !branch.includes(query)
         ) {
@@ -218,9 +342,18 @@ export default function AttendanceDashboardPage() {
         }
       }
 
-      // 2. Department
-      if (filters.department && record.department !== filters.department) {
-        return false;
+      // 2. Department / Role
+      if (filters.department) {
+        const target = filters.department.toLowerCase().trim();
+        const recDept = (record.department || '').toLowerCase().trim();
+        const recRole = (record.role || '').toLowerCase().trim();
+        if (target === 'bm') {
+          if (recDept !== 'bm' && recRole !== 'branch manager') return false;
+        } else if (target === 'abm') {
+          if (recDept !== 'abm' && recRole !== 'assistant branch manager') return false;
+        } else if (recDept !== target && recRole !== target) {
+          return false;
+        }
       }
 
       // 2b. Branch
@@ -233,8 +366,11 @@ export default function AttendanceDashboardPage() {
         return false;
       }
 
-      // 4. Date
-      if (filters.date && record.date !== filters.date) {
+      // 4. Date Range (From - To)
+      if (filters.dateFrom && record.date < filters.dateFrom) {
+        return false;
+      }
+      if (filters.dateTo && record.date > filters.dateTo) {
         return false;
       }
 
@@ -370,7 +506,7 @@ export default function AttendanceDashboardPage() {
 
   // Initialize full 62 employee roster for any date
   const handleInitializeRoster = async (targetDate?: string) => {
-    const dateToInit = targetDate || filters.date || todayStr;
+    const dateToInit = targetDate || filters.dateFrom || filters.dateTo || todayStr;
     setIsSaving(true);
     try {
       const res = await attendanceService.ensureRosterForDate(dateToInit);
@@ -389,20 +525,30 @@ export default function AttendanceDashboardPage() {
 
   // Export filtered attendance records to Excel (.xlsx)
   const handleDownloadExcel = useCallback(() => {
-    const success = exportAttendanceToExcel(filteredRecords, filters.date);
+    const exportLabel =
+      filters.dateFrom && filters.dateTo && filters.dateFrom === filters.dateTo
+        ? filters.dateFrom
+        : filters.dateFrom || filters.dateTo
+        ? `${filters.dateFrom || 'start'}_to_${filters.dateTo || 'end'}`
+        : undefined;
+    const success = exportAttendanceToExcel(filteredRecords, exportLabel);
     if (success) {
       showToast(`Exported ${filteredRecords.length} records to Excel spreadsheet!`, 'success');
     } else {
       showToast('No records available to export.', 'info');
     }
-  }, [filteredRecords, filters.date, showToast]);
+  }, [filteredRecords, filters.dateFrom, filters.dateTo, showToast]);
 
   // Import attendance records from Excel / CSV upload
-  const handleImportExcel = async (importedRecords: Attendance[], targetDate: string) => {
+  const handleImportExcel = async (
+    importedRecords: Attendance[],
+    targetDate: string,
+    replaceExisting = true
+  ) => {
     try {
-      const res = await attendanceService.bulkImportAttendance(importedRecords);
+      const res = await attendanceService.bulkImportAttendance(importedRecords, replaceExisting);
       showToast(`Successfully imported ${res.count} attendance records for ${targetDate}!`, 'success');
-      setFilters((prev) => ({ ...prev, date: targetDate }));
+      setFilters((prev) => ({ ...prev, dateFrom: targetDate, dateTo: targetDate }));
       if (!isLiveFirestore) {
         const all = await attendanceService.getAttendanceRecords();
         setRecords(all);
@@ -475,10 +621,10 @@ export default function AttendanceDashboardPage() {
               </button>
             )}
 
-            {filteredRecords.length < 50 && filters.date && (
+            {filteredRecords.length < 50 && filters.dateFrom && filters.dateFrom === filters.dateTo && (
               <button
                 type="button"
-                onClick={() => handleInitializeRoster(filters.date)}
+                onClick={() => handleInitializeRoster(filters.dateFrom)}
                 disabled={isSaving}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 transition-colors cursor-pointer shadow-2xs"
               >
@@ -486,42 +632,6 @@ export default function AttendanceDashboardPage() {
                 <span>{isSaving ? 'Loading Team...' : `Load Full Team Roster (62 Staff)`}</span>
               </button>
             )}
-
-            <div className="grid grid-cols-3 w-full sm:w-auto sm:inline-flex items-center gap-1 bg-white p-1 rounded-xl sm:rounded-lg border border-slate-200 text-xs shadow-xs">
-              <button
-                type="button"
-                onClick={() => handleFilterChange('date', todayStr)}
-                className={`px-3 py-2 sm:py-1.5 rounded-lg sm:rounded-md font-semibold sm:font-medium text-center transition-all cursor-pointer ${
-                  filters.date === todayStr
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                }`}
-              >
-                Today
-              </button>
-              <button
-                type="button"
-                onClick={() => handleFilterChange('date', yesterdayStr)}
-                className={`px-3 py-2 sm:py-1.5 rounded-lg sm:rounded-md font-semibold sm:font-medium text-center transition-all cursor-pointer ${
-                  filters.date === yesterdayStr
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                }`}
-              >
-                Yesterday
-              </button>
-              <button
-                type="button"
-                onClick={() => handleFilterChange('date', '')}
-                className={`px-3 py-2 sm:py-1.5 rounded-lg sm:rounded-md font-semibold sm:font-medium text-center transition-all cursor-pointer ${
-                  filters.date === ''
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100'
-                }`}
-              >
-                All Records
-              </button>
-            </div>
           </div>
         </div>
 
@@ -533,7 +643,11 @@ export default function AttendanceDashboardPage() {
               title="Total Employees"
               label="Total Employees"
               value={kpiStats.totalEmployees}
-              description="BM & ABM across 54 Branches"
+              description={
+                kpiStats.pendingToday && kpiStats.pendingToday > 0
+                  ? `${kpiStats.pendingToday} pending • 54 Branches`
+                  : 'BM & ABM across 54 Branches'
+              }
               icon={Users}
               variant="blue"
               badgeText="Active"
@@ -592,8 +706,16 @@ export default function AttendanceDashboardPage() {
             filters={filters}
             onFilterChange={handleFilterChange}
             onResetFilters={handleResetFilters}
-            departments={DEPARTMENTS}
-            branches={BRANCHES}
+            departments={availableRoles}
+            branches={availableBranches}
+            customRoles={customRolesList}
+            customBranches={customBranchesList}
+            onAddRole={handleAddCustomRole}
+            onAddBranch={handleAddCustomBranch}
+            onDeleteRole={handleDeleteCustomRole}
+            onDeleteBranch={handleDeleteCustomBranch}
+            todayStr={todayStr}
+            yesterdayStr={yesterdayStr}
             totalResults={filteredRecords.length}
             totalRecords={records.length}
           />
@@ -607,7 +729,12 @@ export default function AttendanceDashboardPage() {
                 Employee Attendance Log
               </h3>
               <span className="text-xs text-slate-500">
-                {filters.date ? `Showing records for ${filters.date}` : 'Showing all historic records'} • {filteredRecords.length} records
+                {filters.dateFrom && filters.dateTo && filters.dateFrom === filters.dateTo
+                  ? `Showing records for ${filters.dateFrom}`
+                  : filters.dateFrom || filters.dateTo
+                  ? `Showing records from ${filters.dateFrom || 'start'} to ${filters.dateTo || 'latest'}`
+                  : 'Showing all historic records'}{' '}
+                • {filteredRecords.length} records
               </span>
             </div>
 
@@ -642,8 +769,8 @@ export default function AttendanceDashboardPage() {
             onReplace={(record) => setRecordToReplace(record)}
             onResetFilters={handleResetFilters}
             onAddNew={handleOpenAddModal}
-            onInitializeRoster={() => handleInitializeRoster(filters.date || todayStr)}
-            activeDate={filters.date}
+            onInitializeRoster={() => handleInitializeRoster(filters.dateFrom || filters.dateTo || todayStr)}
+            activeDate={filters.dateFrom || filters.dateTo}
           />
         </section>
       </main>
@@ -657,8 +784,8 @@ export default function AttendanceDashboardPage() {
         }}
         onSave={handleSaveAttendance}
         initialData={editingRecord}
-        departments={DEPARTMENTS}
-        branches={BRANCHES}
+        departments={availableRoles}
+        branches={availableBranches}
         isSubmitting={isSaving}
       />
 
@@ -687,7 +814,7 @@ export default function AttendanceDashboardPage() {
         isOpen={isImportModalOpen}
         onClose={() => setIsImportModalOpen(false)}
         onImportConfirm={handleImportExcel}
-        defaultDate={filters.date || todayStr}
+        defaultDate={filters.dateFrom || filters.dateTo || todayStr}
       />
     </div>
   );

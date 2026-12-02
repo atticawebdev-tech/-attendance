@@ -1,5 +1,5 @@
 import * as XLSX from 'xlsx';
-import { Attendance, AttendanceStatus, Department, Branch } from '@/types/attendance';
+import { Attendance, AttendanceStatus, Department } from '@/types/attendance';
 import { MASTER_EMPLOYEES, BRANCHES } from '@/lib/dummy-data';
 import { formatToHHmm } from './attendance-utils';
 
@@ -164,15 +164,14 @@ function matchMasterEmployee(name: string, branchHint?: string) {
     (m) => m.name.toLowerCase().replace(/[^a-z0-9]/g, '') === cName
   );
 
-  if (matches.length === 1) return matches[0];
-  if (matches.length > 1 && branchHint) {
+  if (branchHint) {
     const cBranch = branchHint.toLowerCase().replace(/[^a-z0-9]/g, '');
     const branchMatch = matches.find(
       (m) => (m.branch || '').toLowerCase().replace(/[^a-z0-9]/g, '') === cBranch
     );
-    if (branchMatch) return branchMatch;
+    return branchMatch || null;
   }
-  return matches[0] || null;
+  return matches.length === 1 ? matches[0] : matches[0] || null;
 }
 
 /**
@@ -412,14 +411,18 @@ export async function parseAttendanceExcel(
             matched?.email ||
             `${name.toLowerCase().replace(/[^a-z0-9]/g, '')}@atticagold.com`;
 
+          const resolvedBranch = branch || matched?.branch || 'Bannerghatta';
+          const cleanName = name.toLowerCase().replace(/[^a-z0-9]/g, '_');
+          const cleanBranch = resolvedBranch.toLowerCase().replace(/[^a-z0-9]/g, '_');
+
           records.push({
-            id: `imp_${rowDate}_${name.toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
+            id: `imp_${rowDate}_${cleanName}_${cleanBranch}`,
             employeeId: empId,
             name,
             employeeName: name,
             department: 'BM',
             role: 'Branch Manager',
-            branch: matched?.branch || branch,
+            branch: resolvedBranch,
             date: rowDate,
             checkIn,
             checkOut,
@@ -453,14 +456,18 @@ export async function parseAttendanceExcel(
             matched?.email ||
             `${name.toLowerCase().replace(/[^a-z0-9]/g, '')}@atticagold.com`;
 
+          const resolvedBranch = branch || matched?.branch || 'Bannerghatta';
+          const cleanName = name.toLowerCase().replace(/[^a-z0-9]/g, '_');
+          const cleanBranch = resolvedBranch.toLowerCase().replace(/[^a-z0-9]/g, '_');
+
           records.push({
-            id: `imp_${rowDate}_${name.toLowerCase().replace(/[^a-z0-9]/g, '_')}`,
+            id: `imp_${rowDate}_${cleanName}_${cleanBranch}`,
             employeeId: empId,
             name,
             employeeName: name,
             department: 'ABM',
             role: 'Assistant Branch Manager',
-            branch: matched?.branch || branch,
+            branch: resolvedBranch,
             date: rowDate,
             checkIn,
             checkOut,
@@ -657,10 +664,10 @@ export async function parseAttendanceExcel(
     );
   }
 
-  // Deduplicate and merge records by unique key (name + date)
+  // Deduplicate and merge records by unique key (name + branch + date)
   const dedupMap = new Map<string, Attendance>();
   records.forEach((rec) => {
-    const key = `${rec.name.toLowerCase().trim()}_${rec.date}`;
+    const key = `${rec.name.toLowerCase().trim()}_${(rec.branch || '').toLowerCase().trim()}_${rec.date}`;
     const existing = dedupMap.get(key);
 
     if (!existing) {
@@ -709,7 +716,6 @@ export function downloadAttendanceTemplate(targetDate: string) {
 
   const templateRows = MASTER_EMPLOYEES.map((emp, index) => ({
     'SL No': index + 1,
-    'Employee ID': emp.employeeId,
     'Employee Name': emp.name,
     'Role': emp.role,
     'Branch': emp.branch,
@@ -724,7 +730,6 @@ export function downloadAttendanceTemplate(targetDate: string) {
   const worksheet = XLSX.utils.json_to_sheet(templateRows);
   worksheet['!cols'] = [
     { wch: 8 },  // SL No
-    { wch: 14 }, // Employee ID
     { wch: 24 }, // Employee Name
     { wch: 24 }, // Role
     { wch: 22 }, // Branch

@@ -1,18 +1,16 @@
 'use client';
 
-import React, { useState, useEffect, useMemo, useRef } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   X,
   ArrowLeftRight,
   User,
   Building,
-  MapPin,
   Calendar,
   Clock,
   CheckCircle2,
   AlertCircle,
   Loader2,
-  Sparkles,
   ShieldCheck,
   Send,
 } from 'lucide-react';
@@ -32,36 +30,21 @@ interface ReplaceEmployeeModalProps {
   isSubmitting?: boolean;
 }
 
-export default function ReplaceEmployeeModal({
-  isOpen,
+function ReplaceEmployeeModalContent({
   onClose,
   record,
   branches,
   records,
   onAssignReliever,
   isSubmitting = false,
-}: ReplaceEmployeeModalProps) {
-  // Two operational modes:
-  // 1. 'deploy_as_reliever': The clicked person IS the reliever, deploying them to a branch.
-  // 2. 'assign_for_absent': The clicked person is absent, assigning a reliever to cover them.
-  const [mode, setMode] = useState<'deploy_as_reliever' | 'assign_for_absent'>('deploy_as_reliever');
-
-  // Reliever & deployment state
-  const [selectedRelieverName, setSelectedRelieverName] = useState('');
-  const [selectedRelieverBranch, setSelectedRelieverBranch] = useState('');
-  const [customRelieverMode, setCustomRelieverMode] = useState(false);
-
-  // Target destination branch & absent person being covered
-  const [targetBranch, setTargetBranch] = useState<string>('');
-  const [coveringForName, setCoveringForName] = useState<string>('');
-  const [targetAbsentId, setTargetAbsentId] = useState<string>('');
-
-  const [date, setDate] = useState('2026-11-21');
-  const [checkIn, setCheckIn] = useState('09:30');
-  const [checkOut, setCheckOut] = useState('18:30');
-  const [notes, setNotes] = useState('');
-  const [error, setError] = useState<string | null>(null);
-
+}: {
+  onClose: () => void;
+  record: Attendance;
+  branches: Branch[];
+  records?: Attendance[];
+  onAssignReliever: (absentRecordId: string, reliever: RelieverDetails) => Promise<boolean | void> | boolean | void;
+  isSubmitting?: boolean;
+}) {
   // Predefined designated relievers pool
   const designatedRelievers = useMemo(() => {
     return STAFF_MOVEMENTS.map((m) => ({
@@ -75,8 +58,61 @@ export default function ReplaceEmployeeModal({
   // List of all currently absent employees
   const absentStaffList = useMemo(() => {
     const source: Attendance[] = records && records.length > 0 ? records : INITIAL_ATTENDANCE_DATA;
-    return source.filter((r) => r.status === 'Absent' && r.id !== record?.id);
+    return source.filter((r) => r.status === 'Absent' && r.id !== record.id);
   }, [records, record]);
+
+  const isAbsentMode = record.status === 'Absent';
+  const firstReliever = designatedRelievers[0];
+  const firstAbsent = absentStaffList[0];
+  const fallbackNextBranch = branches.find((b) => b !== record.branch) || branches[0];
+
+  const [mode, setMode] = useState<'deploy_as_reliever' | 'assign_for_absent'>(
+    isAbsentMode ? 'assign_for_absent' : 'deploy_as_reliever'
+  );
+  const [selectedRelieverName, setSelectedRelieverName] = useState(
+    isAbsentMode ? firstReliever?.name || '' : record.name
+  );
+  const [selectedRelieverBranch, setSelectedRelieverBranch] = useState(
+    isAbsentMode
+      ? firstReliever?.branch || ''
+      : record.branch || branches[0] || 'Bannerghatta'
+  );
+  const [customRelieverMode, setCustomRelieverMode] = useState(false);
+
+  const [targetBranch, setTargetBranch] = useState<string>(
+    isAbsentMode
+      ? record.branch || branches[0] || 'Bannerghatta'
+      : firstAbsent
+      ? firstAbsent.branch || branches[1] || 'Rajajinagar'
+      : fallbackNextBranch
+  );
+  const [coveringForName, setCoveringForName] = useState<string>(
+    isAbsentMode
+      ? record.name
+      : firstAbsent
+      ? firstAbsent.name
+      : 'General Support / Handover'
+  );
+  const [targetAbsentId, setTargetAbsentId] = useState<string>(
+    isAbsentMode ? record.id : firstAbsent ? firstAbsent.id : record.id
+  );
+
+  const [date, setDate] = useState(record.date || '2026-11-21');
+  const [checkIn, setCheckIn] = useState('09:30');
+  const [checkOut, setCheckOut] = useState('18:30');
+  const [notes, setNotes] = useState(() => {
+    if (isAbsentMode && firstReliever) {
+      return `Reliever ${firstReliever.name} (${firstReliever.branch} -> ${record.branch}) covering for ${record.name}`;
+    }
+    if (!isAbsentMode && firstAbsent) {
+      return `Reliever ${record.name} (${record.branch} -> ${firstAbsent.branch}) covering for ${firstAbsent.name}`;
+    }
+    if (!isAbsentMode) {
+      return `Reliever ${record.name} (${record.branch} -> ${fallbackNextBranch}) inter-branch support`;
+    }
+    return '';
+  });
+  const [error, setError] = useState<string | null>(null);
 
   // Unified list of all available staff who can act as relievers
   const availableRelieverStaff = useMemo(() => {
@@ -112,55 +148,6 @@ export default function ReplaceEmployeeModal({
 
     return list;
   }, [designatedRelievers, records, record]);
-
-  // When modal opens, intelligently default mode and values based on the clicked record
-  useEffect(() => {
-    if (record) {
-      setError(null);
-      setDate(record.date || '2026-11-21');
-      setCheckIn('09:30');
-      setCheckOut('18:30');
-      setCustomRelieverMode(false);
-
-      if (record.status === 'Absent') {
-        // Mode: Assign a reliever for this absent employee
-        setMode('assign_for_absent');
-        setTargetBranch(record.branch || branches[0] || 'Bannerghatta');
-        setCoveringForName(record.name);
-        setTargetAbsentId(record.id);
-
-        // Pre-select first designated reliever
-        const firstReliever = designatedRelievers[0];
-        if (firstReliever) {
-          setSelectedRelieverName(firstReliever.name);
-          setSelectedRelieverBranch(firstReliever.branch);
-          setNotes(`Reliever ${firstReliever.name} (${firstReliever.branch} -> ${record.branch}) covering for ${record.name}`);
-        }
-      } else {
-        // Mode: The clicked employee IS the reliever being deployed to another branch!
-        setMode('deploy_as_reliever');
-        setSelectedRelieverName(record.name);
-        setSelectedRelieverBranch(record.branch || branches[0] || 'Bannerghatta');
-
-        // Pick the first absent employee branch if available, else next branch
-        if (absentStaffList.length > 0) {
-          const firstAbsent = absentStaffList[0];
-          setTargetBranch(firstAbsent.branch || branches[1] || 'Rajajinagar');
-          setCoveringForName(firstAbsent.name);
-          setTargetAbsentId(firstAbsent.id);
-          setNotes(`Reliever ${record.name} (${record.branch} -> ${firstAbsent.branch}) covering for ${firstAbsent.name}`);
-        } else {
-          const nextBranch = branches.find((b) => b !== record.branch) || branches[0];
-          setTargetBranch(nextBranch);
-          setCoveringForName('General Support / Handover');
-          setTargetAbsentId(record.id);
-          setNotes(`Reliever ${record.name} (${record.branch} -> ${nextBranch}) inter-branch support`);
-        }
-      }
-    }
-  }, [record, branches, designatedRelievers, absentStaffList]);
-
-  if (!isOpen || !record) return null;
 
   // Handle Mode Switch
   const handleSwitchMode = (newMode: 'deploy_as_reliever' | 'assign_for_absent') => {
@@ -585,5 +572,20 @@ export default function ReplaceEmployeeModal({
         </form>
       </div>
     </div>
+  );
+}
+
+export default function ReplaceEmployeeModal(props: ReplaceEmployeeModalProps) {
+  if (!props.isOpen || !props.record) return null;
+  return (
+    <ReplaceEmployeeModalContent
+      key={props.record.id}
+      onClose={props.onClose}
+      record={props.record}
+      branches={props.branches}
+      records={props.records}
+      onAssignReliever={props.onAssignReliever}
+      isSubmitting={props.isSubmitting}
+    />
   );
 }

@@ -1,23 +1,4 @@
 import {
-  collection,
-  doc,
-  getDocs,
-  getDoc,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  onSnapshot,
-  query,
-  where,
-  orderBy,
-  serverTimestamp,
-  runTransaction,
-  writeBatch,
-  Timestamp,
-  Unsubscribe,
-} from 'firebase/firestore';
-import { db, isFirebaseConfigured } from '@/lib/firebase';
-import {
   Attendance,
   AttendanceFiltersState,
   AttendanceStats,
@@ -34,9 +15,7 @@ import {
   generateDeterministicDocId,
   searchAttendance,
 } from './attendance-utils';
-import {
-  validateAttendanceOrThrow,
-} from './attendance-validation';
+import { validateAttendanceOrThrow } from './attendance-validation';
 
 export class DuplicateAttendanceError extends Error {
   constructor(message: string) {
@@ -52,22 +31,14 @@ export class NotFoundError extends Error {
   }
 }
 
-export class FirebaseNotConfiguredError extends Error {
-  constructor(message = 'Firebase environment variables are not configured in .env.local') {
-    super(message);
-    this.name = 'FirebaseNotConfiguredError';
-  }
-}
-
 /**
  * AttendanceService:
- * Full-stack data service supporting Cloud Firestore with real-time onSnapshot listeners,
- * Firestore transactions for duplicate prevention, and an automated local fallback.
+ * Full-stack data service backed by MySQL via Next.js API routes (/api/attendance),
+ * with automatic local in-memory fallback when DATABASE_URL is not configured.
  */
 class AttendanceService {
-  private collectionName = 'attendance';
+  private mysqlConfigured: boolean | null = null;
 
-  // In-memory fallback data store
   private fallbackRecords: Attendance[] = INITIAL_ATTENDANCE_DATA.map((item) => ({
     ...item,
     name: item.name || item.employeeName || 'Unknown Employee',
@@ -75,6 +46,8 @@ class AttendanceService {
     checkOut: formatToHHmm(item.checkOut),
     createdAt: item.createdAt || new Date('2026-11-20T08:00:00Z').toISOString(),
   }));
+
+  private listeners: Set<(records: Attendance[]) => void> = new Set();
 
   constructor() {
     this.ensureTodayRosterInMemory();
@@ -89,894 +62,379 @@ class AttendanceService {
     }
   }
 
-  // Local subscription listeners when using fallback mode
-  private localListeners: Set<(records: Attendance[]) => void> = new Set();
+  public isLiveFirestore(): boolean {
+    return this.mysqlConfigured === true;
+  }
 
-  private notifyLocalListeners() {
-    const records = [...this.fallbackRecords];
-    this.localListeners.forEach((listener) => {
+  private notifyFallbackListeners() {
+    const snapshot = [...this.fallbackRecords];
+    this.listeners.forEach((listener) => {
       try {
-        listener(records);
+        listener(snapshot);
       } catch (e) {
-        console.error('Local listener error:', e);
+        console.error('Listener error:', e);
       }
     });
   }
 
-  /**
-   * Helper to convert Firestore timestamp or ISO string to ISO string.
-   */
-  private formatCreatedAt(val: unknown): string {
-    if (!val) return new Date().toISOString();
-    if (val instanceof Timestamp) {
-      return val.toDate().toISOString();
+  private async refreshFromApi(): Promise<Attendance[]> {
+    const res = await fetch('/api/attendance', { cache: 'no-store' });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.error || 'Failed to fetch attendance records from MySQL');
     }
-    if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
-      return (val as { toDate: () => Date }).toDate().toISOString();
+    const data = (await res.json()) as { configured: boolean; records: Attendance[] };
+    this.mysqlConfigured = Boolean(data.configured);
+
+    if (!data.configured) {
+      return [...this.fallbackRecords];
     }
-    if (typeof val === 'string') return val;
-    return new Date().toISOString();
-  }
 
-  /**
-   * Checks whether Firebase is currently connected and ready.
-   */
-  isLiveFirestore(): boolean {
-    return isFirebaseConfigured() && Boolean(db);
-  }
-
-  /**
-   * Real-time subscription to attendance records using Firestore onSnapshot.
-   * Cleans up cleanly when unsubscribe is invoked by the component.
-   */
-  subscribeToAttendance(
-    onUpdate: (records: Attendance[]) => void,
-    onError: (error: Error) => void
-  ): Unsubscribe {
-    // 1. Live Cloud Firestore onSnapshot subscription
-    if (this.isLiveFirestore() && db) {
+    this.listeners.forEach((listener) => {
       try {
-        const attendanceRef = collection(db, this.collectionName);
-        const q = query(attendanceRef, orderBy('date', 'desc'));
-
-        const unsubscribe = onSnapshot(
-          q,
-          (snapshot) => {
-            const records: Attendance[] = snapshot.docs.map((docSnap) => {
-              const data = docSnap.data();
-              return {
-                id: docSnap.id,
-                name: data.name || '',
-                employeeName: data.name || '',
-                department: data.department || '',
-                branch: data.branch || 'Bannerghatta',
-                date: data.date || '',
-                checkIn: data.checkIn || '--:--',
-                checkOut: data.checkOut || '--:--',
-                status: data.status || 'Present',
-                employeeId: data.employeeId || '',
-                email: data.email || '',
-                role: data.role || '',
-                notes: data.notes || '',
-                isReliever: Boolean(data.isReliever),
-                coveringFor: data.coveringFor || '',
-                relieverName: data.relieverName || '',
-                relieverPhone: data.relieverPhone || '',
-                relieverFromBranch: data.relieverFromBranch || '',
-                createdAt: this.formatCreatedAt(data.createdAt),
-              };
-            });
-
-            // Sort by date desc, name asc
-            records.sort((a, b) => {
-              const dateCmp = b.date.localeCompare(a.date);
-              if (dateCmp !== 0) return dateCmp;
-              return a.name.localeCompare(b.name);
-            });
-
-            onUpdate(records);
-
-            // If today has no records in Firestore, automatically populate today's roster
-            const today = new Date().toISOString().split('T')[0];
-            const hasToday = records.some((r) => r.date === today);
-            if (!hasToday) {
-              this.ensureRosterForDate(today).catch(console.warn);
-            }
-          },
-          (error) => {
-            console.warn('Firestore onSnapshot notice (offline or reconnecting):', error);
-            if ((error as { code?: string }).code === 'unavailable') {
-              // Ensure user sees the Bangalore records while connection re-establishes
-              onUpdate([...this.fallbackRecords]);
-            }
-            onError(error);
-          }
-        );
-
-        return unsubscribe;
-      } catch (err) {
-        const error = err instanceof Error ? err : new Error('Failed to subscribe to Firestore');
-        onError(error);
-        return () => {};
+        listener(data.records);
+      } catch (e) {
+        console.error('Listener error:', e);
       }
-    }
+    });
+    return data.records;
+  }
 
-    // 2. Fallback in-memory subscription for local development or demo
-    this.ensureTodayRosterInMemory();
-    this.localListeners.add(onUpdate);
-    onUpdate([...this.fallbackRecords]);
+  public subscribeToAttendance(
+    onData: (records: Attendance[]) => void,
+    onError?: (error: Error) => void
+  ): () => void {
+    this.listeners.add(onData);
+
+    const load = async () => {
+      try {
+        const records = await this.refreshFromApi();
+        onData(records);
+      } catch (err) {
+        if (onError) {
+          onError(err instanceof Error ? err : new Error('Failed to load attendance'));
+        }
+        onData([...this.fallbackRecords]);
+      }
+    };
+
+    load();
+    const intervalId = setInterval(() => {
+      if (this.mysqlConfigured !== false) {
+        this.refreshFromApi().catch(() => {});
+      }
+    }, 15000);
 
     return () => {
-      this.localListeners.delete(onUpdate);
+      clearInterval(intervalId);
+      this.listeners.delete(onData);
     };
   }
 
-  /**
-   * Retrieves all records with optional filters.
-   */
-  async getAttendanceRecords(filters?: Partial<AttendanceFiltersState>): Promise<Attendance[]> {
-    let result: Attendance[] = [];
-
-    if (this.isLiveFirestore() && db) {
-      try {
-        const attendanceRef = collection(db, this.collectionName);
-        const q = query(attendanceRef, orderBy('date', 'desc'));
-        const snapshot = await getDocs(q);
-
-        result = snapshot.docs.map((docSnap) => {
-          const data = docSnap.data();
-          return {
-            id: docSnap.id,
-            name: data.name || '',
-            employeeName: data.name || '',
-            department: data.department || '',
-            branch: data.branch || 'Bannerghatta',
-            date: data.date || '',
-            checkIn: data.checkIn || '--:--',
-            checkOut: data.checkOut || '--:--',
-            status: data.status || 'Present',
-            employeeId: data.employeeId || '',
-            email: data.email || '',
-            role: data.role || '',
-            notes: data.notes || '',
-            isReliever: Boolean(data.isReliever),
-            coveringFor: data.coveringFor || '',
-            relieverName: data.relieverName || '',
-            relieverPhone: data.relieverPhone || '',
-            relieverFromBranch: data.relieverFromBranch || '',
-            createdAt: this.formatCreatedAt(data.createdAt),
-          };
-        });
-      } catch (err) {
-        console.warn('Firestore fetch failed, falling back to local memory:', err);
-        result = [...this.fallbackRecords];
-      }
-    } else {
-      result = [...this.fallbackRecords];
-    }
-
-    if (filters) {
-      const fullFilters: AttendanceFiltersState = {
-        searchQuery: filters.searchQuery || '',
-        department: filters.department || '',
-        branch: filters.branch || '',
-        status: filters.status || '',
-        date: filters.date || '',
-      };
-      result = filterAttendanceRecords(result, fullFilters);
-    }
-
-    return result.sort((a, b) => {
-      const dateCompare = b.date.localeCompare(a.date);
-      if (dateCompare !== 0) return dateCompare;
-      return a.name.localeCompare(b.name);
+  public async getAttendanceRecords(filters?: Partial<AttendanceFiltersState>): Promise<Attendance[]> {
+    const allRecords = await this.refreshFromApi();
+    if (!filters) return allRecords;
+    return filterAttendanceRecords(allRecords, {
+      searchQuery: filters.searchQuery || '',
+      department: filters.department || '',
+      branch: filters.branch || '',
+      status: filters.status || '',
+      dateFrom: filters.dateFrom || '',
+      dateTo: filters.dateTo || '',
+      date: filters.date || '',
     });
   }
 
-  /**
-   * Retrieves a single record by ID.
-   */
-  async getAttendanceById(id: string): Promise<Attendance | null> {
-    if (this.isLiveFirestore() && db) {
-      try {
-        const docRef = doc(db, this.collectionName, id);
-        const docSnap = await getDoc(docRef);
-        if (!docSnap.exists()) return null;
+  public async createAttendance(data: CreateAttendanceDTO): Promise<Attendance> {
+    const targetName = (data.name || data.employeeName || '').trim();
+    const targetDate = data.date.trim();
 
-        const data = docSnap.data();
-        return {
-          id: docSnap.id,
-          name: data.name || '',
-          employeeName: data.name || '',
-          department: data.department || '',
-          branch: data.branch || 'Bannerghatta',
-          date: data.date || '',
-          checkIn: data.checkIn || '--:--',
-          checkOut: data.checkOut || '--:--',
-          status: data.status || 'Present',
-          employeeId: data.employeeId || '',
-          email: data.email || '',
-          notes: data.notes || '',
-          createdAt: this.formatCreatedAt(data.createdAt),
-        };
-      } catch (e) {
-        console.warn('Firestore getById failed, checking fallback:', e);
-      }
-    }
-
-    const record = this.fallbackRecords.find((r) => r.id === id);
-    return record ? { ...record } : null;
-  }
-
-  /**
-   * Creates an attendance record with transactional duplicate prevention.
-   */
-  async createAttendance(data: CreateAttendanceDTO): Promise<Attendance> {
-    const candidateName = (data.name ?? data.employeeName ?? '').trim();
-
-    // 1. Validate payload
     validateAttendanceOrThrow({
-      ...data,
-      name: candidateName,
+      name: targetName,
+      department: data.department,
+      branch: data.branch,
+      date: targetDate,
+      status: data.status,
+      checkIn: data.status === 'Absent' ? '--:--' : data.checkIn,
+      checkOut: data.status === 'Absent' ? '--:--' : data.checkOut,
     });
+
+    if (this.mysqlConfigured !== false) {
+      const res = await fetch('/api/attendance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'create', data }),
+      });
+
+      if (res.status === 503) {
+        this.mysqlConfigured = false;
+      } else {
+        const body = await res.json().catch(() => ({}));
+        if (res.status === 409) {
+          throw new DuplicateAttendanceError(body.error || 'Duplicate attendance record');
+        }
+        if (!res.ok) {
+          throw new Error(body.error || 'Failed to create attendance record');
+        }
+        await this.refreshFromApi();
+        return body.record as Attendance;
+      }
+    }
+
+    // Fallback in-memory
+    const dupCheck = checkDuplicateAttendance(this.fallbackRecords, {
+      name: targetName,
+      date: targetDate,
+      employeeId: data.employeeId,
+    });
+    if (dupCheck.isDuplicate) {
+      throw new DuplicateAttendanceError(dupCheck.message!);
+    }
 
     const isAbsent = data.status === 'Absent';
-    const employeeId = data.employeeId || `EMP-${Math.floor(1000 + Math.random() * 9000)}`;
-    const email = data.email || `${candidateName.toLowerCase().replace(/\s+/g, '.')}@company.com`;
-    const checkIn = isAbsent ? '--:--' : formatToHHmm(data.checkIn);
-    const checkOut = isAbsent ? '--:--' : formatToHHmm(data.checkOut);
-
-    // 2. LIVE FIRESTORE: Transactional Duplicate Prevention & Document Creation
-    if (this.isLiveFirestore() && db) {
-      // Deterministic document ID to strictly guarantee uniqueness at the Firestore database level
-      const docId = data.id || generateDeterministicDocId(candidateName, data.date, employeeId);
-      const docRef = doc(db, this.collectionName, docId);
-
-      await runTransaction(db, async (transaction) => {
-        const existingDoc = await transaction.get(docRef);
-        if (existingDoc.exists()) {
-          throw new DuplicateAttendanceError(
-            `An attendance record for "${candidateName}" on ${data.date} already exists in Firestore.`
-          );
-        }
-
-        transaction.set(docRef, {
-          name: candidateName,
-          department: data.department,
-          branch: data.branch || 'Bannerghatta',
-          date: data.date.trim(),
-          checkIn,
-          checkOut,
-          status: data.status,
-          employeeId,
-          email,
-          notes: data.notes?.trim() || '',
-          createdAt: serverTimestamp(),
-        });
-      });
-
-      return {
-        id: docId,
-        name: candidateName,
-        employeeName: candidateName,
-        department: data.department,
-        branch: data.branch || 'Bannerghatta',
-        date: data.date.trim(),
-        checkIn,
-        checkOut,
-        status: data.status,
-        employeeId,
-        email,
-        notes: data.notes?.trim() || '',
-        createdAt: new Date().toISOString(),
-      };
-    }
-
-    // 3. FALLBACK LOCAL: In-memory store
-    const dupCheck = checkDuplicateAttendance(this.fallbackRecords, {
-      name: candidateName,
-      date: data.date,
-      employeeId,
-    });
-
-    if (dupCheck.isDuplicate) {
-      throw new DuplicateAttendanceError(
-        dupCheck.message || `An attendance record for "${candidateName}" on ${data.date} already exists.`
-      );
-    }
-
     const newRecord: Attendance = {
-      id: data.id || generateDeterministicDocId(candidateName, data.date, employeeId),
-      name: candidateName,
-      employeeName: candidateName,
-      employeeId,
-      email,
+      id: generateDeterministicDocId(targetName, targetDate, data.employeeId),
+      employeeId: data.employeeId || `EMP-${Math.floor(1000 + Math.random() * 9000)}`,
+      name: targetName,
+      employeeName: targetName,
       department: data.department,
+      role: data.role || data.department,
       branch: data.branch || 'Bannerghatta',
-      date: data.date.trim(),
-      checkIn,
-      checkOut,
+      date: targetDate,
+      checkIn: isAbsent ? '--:--' : formatToHHmm(data.checkIn || '09:30'),
+      checkOut: isAbsent ? '--:--' : formatToHHmm(data.checkOut || '18:30'),
       status: data.status,
-      notes: data.notes?.trim() || '',
+      notes: data.notes || '',
+      email:
+        data.email ||
+        `${targetName.toLowerCase().replace(/[^a-z0-9]/g, '')}@atticagold.com`,
       createdAt: new Date().toISOString(),
     };
-
     this.fallbackRecords = [newRecord, ...this.fallbackRecords];
-    this.notifyLocalListeners();
-
-    return { ...newRecord };
+    this.notifyFallbackListeners();
+    return newRecord;
   }
 
-  /**
-   * Updates an existing attendance record.
-   */
-  async updateAttendance(id: string, data: UpdateAttendanceDTO): Promise<Attendance> {
-    const existing = await this.getAttendanceById(id);
-    if (!existing) {
-      throw new NotFoundError(`Attendance record with ID "${id}" was not found.`);
-    }
-
-    const candidateName = (data.name ?? data.employeeName ?? existing.name).trim();
-    const candidateDate = (data.date ?? existing.date).trim();
-    const candidateStatus = data.status ?? existing.status;
-    const isAbsent = candidateStatus === 'Absent';
-
-    // 1. Validate updated payload
-    validateAttendanceOrThrow({
-      ...existing,
-      ...data,
-      name: candidateName,
-      date: candidateDate,
-      status: candidateStatus,
-    });
-
-    const checkIn = isAbsent ? '--:--' : formatToHHmm(data.checkIn ?? existing.checkIn);
-    const checkOut = isAbsent ? '--:--' : formatToHHmm(data.checkOut ?? existing.checkOut);
-
-    // 2. LIVE FIRESTORE
-    if (this.isLiveFirestore() && db) {
-      const docRef = doc(db, this.collectionName, id);
-
-      // Check duplicate if name or date changed
-      if (candidateName !== existing.name || candidateDate !== existing.date) {
-        const dupId = generateDeterministicDocId(candidateName, candidateDate, existing.employeeId);
-        if (dupId !== id) {
-          const dupDoc = await getDoc(doc(db, this.collectionName, dupId));
-          if (dupDoc.exists()) {
-            throw new DuplicateAttendanceError(
-              `An attendance record for "${candidateName}" on ${candidateDate} already exists.`
-            );
-          }
-        }
-      }
-
-      await updateDoc(docRef, {
-        name: candidateName,
-        department: data.department ?? existing.department,
-        branch: data.branch ?? existing.branch ?? 'Bannerghatta',
-        date: candidateDate,
-        status: candidateStatus,
-        checkIn,
-        checkOut,
-        notes: data.notes !== undefined ? data.notes.trim() : existing.notes,
-        // createdAt is intentionally preserved
+  public async updateAttendance(id: string, data: UpdateAttendanceDTO): Promise<Attendance> {
+    if (this.mysqlConfigured !== false) {
+      const res = await fetch(`/api/attendance/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
       });
 
-      return {
-        ...existing,
-        ...data,
-        name: candidateName,
-        employeeName: candidateName,
-        department: data.department ?? existing.department,
-        branch: data.branch ?? existing.branch ?? 'Bannerghatta',
-        date: candidateDate,
-        status: candidateStatus,
-        checkIn,
-        checkOut,
-      };
+      if (res.status === 503) {
+        this.mysqlConfigured = false;
+      } else {
+        const body = await res.json().catch(() => ({}));
+        if (res.status === 404) {
+          throw new NotFoundError(body.error || 'Record not found');
+        }
+        if (!res.ok) {
+          throw new Error(body.error || 'Failed to update attendance record');
+        }
+        await this.refreshFromApi();
+        return body.record as Attendance;
+      }
     }
 
-    // 3. FALLBACK LOCAL
-    const dupCheck = checkDuplicateAttendance(this.fallbackRecords, {
-      id,
-      name: candidateName,
-      date: candidateDate,
-      employeeId: data.employeeId ?? existing.employeeId,
-    });
-
-    if (dupCheck.isDuplicate) {
-      throw new DuplicateAttendanceError(
-        dupCheck.message || `An attendance record for "${candidateName}" on ${candidateDate} already exists.`
-      );
-    }
-
+    const index = this.fallbackRecords.findIndex((r) => r.id === id);
+    if (index === -1) throw new NotFoundError(`Attendance record with ID "${id}" not found.`);
+    const existing = this.fallbackRecords[index];
+    const newStatus = data.status ?? existing.status;
+    const isAbsent = newStatus === 'Absent';
     const updated: Attendance = {
       ...existing,
       ...data,
-      name: candidateName,
-      employeeName: candidateName,
-      department: data.department ?? existing.department,
-      branch: data.branch ?? existing.branch ?? 'Bannerghatta',
-      date: candidateDate,
-      status: candidateStatus,
-      checkIn,
-      checkOut,
+      name: data.name ?? data.employeeName ?? existing.name,
+      employeeName: data.name ?? data.employeeName ?? existing.name,
+      status: newStatus,
+      checkIn: isAbsent ? '--:--' : formatToHHmm(data.checkIn ?? existing.checkIn),
+      checkOut: isAbsent ? '--:--' : formatToHHmm(data.checkOut ?? existing.checkOut),
     };
-
-    const idx = this.fallbackRecords.findIndex((r) => r.id === id);
-    if (idx !== -1) {
-      this.fallbackRecords[idx] = updated;
-      this.notifyLocalListeners();
-    }
-
+    this.fallbackRecords[index] = updated;
+    this.notifyFallbackListeners();
     return updated;
   }
 
-  /**
-   * Deletes an attendance record by ID.
-   */
-  async deleteAttendance(id: string): Promise<boolean> {
-    if (this.isLiveFirestore() && db) {
-      const docRef = doc(db, this.collectionName, id);
-      const docSnap = await getDoc(docRef);
-      if (!docSnap.exists()) {
-        throw new NotFoundError(`Attendance record with ID "${id}" was not found.`);
+  public async deleteAttendance(id: string): Promise<void> {
+    if (this.mysqlConfigured !== false) {
+      const res = await fetch(`/api/attendance/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      });
+      if (res.status === 503) {
+        this.mysqlConfigured = false;
+      } else if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || 'Failed to delete attendance record');
+      } else {
+        await this.refreshFromApi();
+        return;
       }
-      await deleteDoc(docRef);
-      return true;
-    }
-
-    const idx = this.fallbackRecords.findIndex((r) => r.id === id);
-    if (idx === -1) {
-      throw new NotFoundError(`Attendance record with ID "${id}" was not found.`);
     }
 
     this.fallbackRecords = this.fallbackRecords.filter((r) => r.id !== id);
-    this.notifyLocalListeners();
-    return true;
+    this.notifyFallbackListeners();
   }
 
-  /**
-   * Seeds Cloud Firestore with initial sample records (one-click helper).
-   */
-  async seedFirestoreWithSampleData(): Promise<{ count: number }> {
-    if (!this.isLiveFirestore() || !db) {
-      throw new FirebaseNotConfiguredError();
-    }
-
-    let seededCount = 0;
-    for (const record of INITIAL_ATTENDANCE_DATA) {
-      const docId = generateDeterministicDocId(record.name, record.date, record.employeeId);
-      const docRef = doc(db, this.collectionName, docId);
-      const existing = await getDoc(docRef);
-
-      if (!existing.exists()) {
-        const isAbsent = record.status === 'Absent';
-        await runTransaction(db, async (t) => {
-          t.set(docRef, {
-            name: record.name,
-            department: record.department,
-            branch: record.branch || 'Bannerghatta',
-            date: record.date,
-            checkIn: isAbsent ? '--:--' : formatToHHmm(record.checkIn),
-            checkOut: isAbsent ? '--:--' : formatToHHmm(record.checkOut),
-            status: record.status,
-            employeeId: record.employeeId,
-            email: record.email,
-            notes: record.notes || '',
-            createdAt: serverTimestamp(),
-          });
-        });
-        seededCount++;
-      }
-    }
-
-    return { count: seededCount };
-  }
-
-  /**
-   * Ensures all 62 employees in the master roster are populated for the specified date.
-   * If some employees (or a test employee) already exist, it fills in any missing employees.
-   */
-  async ensureRosterForDate(targetDate: string): Promise<{ count: number }> {
-    const isLive = this.isLiveFirestore();
-    const roster = generateRosterForDate(targetDate);
-    let addedCount = 0;
-
-    if (isLive && db) {
-      try {
-        const attendanceRef = collection(db, this.collectionName);
-        const q = query(attendanceRef, where('date', '==', targetDate));
-        const snap = await getDocs(q);
-
-        // Map existing employees by normalized name or employeeId
-        const existingSet = new Set<string>();
-        snap.docs.forEach((docSnap) => {
-          const d = docSnap.data();
-          const name = (d.name || '').toLowerCase().trim();
-          const empId = (d.employeeId || '').toLowerCase().trim();
-          if (name) existingSet.add(name);
-          if (empId) existingSet.add(empId);
-        });
-
-        for (const record of roster) {
-          const nameKey = record.name.toLowerCase().trim();
-          const empIdKey = (record.employeeId || '').toLowerCase().trim();
-
-          // Only create if this employee isn't recorded for this date yet
-          if (!existingSet.has(nameKey) && !existingSet.has(empIdKey)) {
-            const docId = generateDeterministicDocId(record.name, targetDate, record.employeeId);
-            const docRef = doc(db, this.collectionName, docId);
-            await setDoc(docRef, {
-              name: record.name,
-              department: record.department,
-              branch: record.branch || 'Bannerghatta',
-              date: targetDate,
-              checkIn: record.checkIn,
-              checkOut: record.checkOut,
-              status: record.status,
-              employeeId: record.employeeId,
-              email: record.email,
-              role: record.role,
-              notes: record.notes || 'On-Duty regular hours',
-              createdAt: serverTimestamp(),
-            });
-            addedCount++;
-          }
-        }
-        return { count: snap.size + addedCount };
-      } catch (err) {
-        console.warn('Failed to ensure roster in Firestore, falling back to local:', err);
-      }
-    }
-
-    // In-memory fallback
-    const existingSet = new Set<string>();
-    this.fallbackRecords
-      .filter((r) => r.date === targetDate)
-      .forEach((r) => {
-        const name = (r.name || r.employeeName || '').toLowerCase().trim();
-        const empId = (r.employeeId || '').toLowerCase().trim();
-        if (name) existingSet.add(name);
-        if (empId) existingSet.add(empId);
-      });
-
-    const missingRecords = roster.filter((r) => {
-      const nameKey = r.name.toLowerCase().trim();
-      const empIdKey = (r.employeeId || '').toLowerCase().trim();
-      return !existingSet.has(nameKey) && !existingSet.has(empIdKey);
-    });
-
-    if (missingRecords.length > 0) {
-      this.fallbackRecords = [...this.fallbackRecords, ...missingRecords];
-      this.notifyLocalListeners();
-      addedCount = missingRecords.length;
-    }
-
-    const totalForDate = this.fallbackRecords.filter((r) => r.date === targetDate).length;
-    return { count: totalForDate };
-  }
-
-  /**
-   * Resets auto-seeded records for a date from Present to Pending so that Present Today starts at 0,
-   * matching real-world workflow where presence is only marked via Edit or Excel upload.
-   */
-  async resetUnverifiedToPending(targetDate: string): Promise<number> {
-    const isLive = this.isLiveFirestore();
-    let updatedCount = 0;
-
-    if (isLive && db) {
-      try {
-        const attendanceRef = collection(db, this.collectionName);
-        const q = query(attendanceRef, where('date', '==', targetDate));
-        const snap = await getDocs(q);
-        const batch = writeBatch(db);
-
-        snap.docs.forEach((docSnap) => {
-          const d = docSnap.data();
-          const name = (d.name || '').toLowerCase().trim();
-          // Reset only auto-generated records that are falsely marked Present before verification
-          if (
-            d.status === 'Present' &&
-            name !== 'test' &&
-            !d.isReliever &&
-            !d.relieverName
-          ) {
-            batch.update(docSnap.ref, {
-              status: 'Pending',
-              checkIn: '--:--',
-              checkOut: '--:--',
-              notes: 'Pending attendance marking / Excel upload',
-            });
-            updatedCount++;
-          }
-        });
-
-        if (updatedCount > 0) {
-          await batch.commit();
-        }
-        return updatedCount;
-      } catch (err) {
-        console.warn('resetUnverifiedToPending error:', err);
-      }
-    }
-
-    // In-memory fallback
-    this.fallbackRecords = this.fallbackRecords.map((r) => {
-      const name = (r.name || r.employeeName || '').toLowerCase().trim();
-      if (
-        r.date === targetDate &&
-        r.status === 'Present' &&
-        name !== 'test' &&
-        !r.isReliever &&
-        !r.relieverName
-      ) {
-        updatedCount++;
-        return {
-          ...r,
-          status: 'Pending',
-          checkIn: '--:--',
-          checkOut: '--:--',
-          notes: 'Pending attendance marking / Excel upload',
-        };
-      }
-      return r;
-    });
-
-    if (updatedCount > 0) {
-      this.notifyLocalListeners();
-    }
-
-    return updatedCount;
-  }
-
-  /**
-   * Bulk imports attendance records from an Excel / CSV upload.
-   * Efficiently upserts all records into Firestore using writeBatch or local fallback.
-   */
-  async bulkImportAttendance(records: Attendance[]): Promise<{ count: number }> {
-    if (records.length === 0) return { count: 0 };
-
-    const isLive = this.isLiveFirestore();
-    if (isLive && db) {
-      const batch = writeBatch(db);
-      for (const rec of records) {
-        const docId = generateDeterministicDocId(rec.name, rec.date, rec.employeeId);
-        const docRef = doc(db, this.collectionName, docId);
-        batch.set(
-          docRef,
-          {
-            name: rec.name,
-            department: rec.department,
-            branch: rec.branch,
-            date: rec.date,
-            checkIn: rec.checkIn,
-            checkOut: rec.checkOut,
-            status: rec.status,
-            employeeId: rec.employeeId,
-            email: rec.email,
-            role: rec.role,
-            notes: rec.notes || '',
-            isReliever: Boolean(rec.isReliever),
-            relieverName: rec.relieverName || '',
-            relieverPhone: rec.relieverPhone || '',
-            relieverFromBranch: rec.relieverFromBranch || '',
-            coveringFor: rec.coveringFor || '',
-            createdAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
-      }
-      await batch.commit();
-      return { count: records.length };
-    }
-
-    // In-memory fallback
-    const incomingMap = new Map<string, Attendance>();
-    records.forEach((r) => {
-      const key = `${r.name.toLowerCase().trim()}_${r.date}`;
-      incomingMap.set(key, r);
-    });
-
-    const updatedFallback = this.fallbackRecords.filter((r) => {
-      const key = `${(r.name || r.employeeName || '').toLowerCase().trim()}_${r.date}`;
-      return !incomingMap.has(key);
-    });
-
-    this.fallbackRecords = [...records, ...updatedFallback];
-    this.notifyLocalListeners();
-    return { count: records.length };
-  }
-
-  /**
-   * Computes statistics dynamically.
-   */
-  async calculateStatistics(targetDate?: string): Promise<AttendanceStats> {
-    const allRecords = await this.getAttendanceRecords();
-    return calculateAttendanceStats(allRecords, targetDate);
-  }
-
-  /**
-   * Assigns a reliever / replacement employee to cover for an absent staff member.
-   */
-  async assignReliever(
+  public async assignReliever(
     absentRecordId: string,
     reliever: RelieverDetails
   ): Promise<{ absentRecord: Attendance; relieverRecord: Attendance }> {
-    const isLive = this.isLiveFirestore();
-    const cleanRelieverName = reliever.relieverName.toLowerCase().replace(/[^a-z0-9]/g, '_');
-    const cleanBranch = reliever.toBranch.toLowerCase().replace(/[^a-z0-9]/g, '_');
-    const relieverRecordId = `reliever_${reliever.date}_${cleanRelieverName}_${cleanBranch}`;
-    const relieverEmployeeId = `EMP-REL-${Date.now().toString().slice(-4)}`;
+    if (this.mysqlConfigured !== false) {
+      const res = await fetch('/api/attendance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'assignReliever', absentRecordId, reliever }),
+      });
+      if (res.status === 503) {
+        this.mysqlConfigured = false;
+      } else {
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(body.error || 'Failed to assign reliever');
+        }
+        await this.refreshFromApi();
+        return body as { absentRecord: Attendance; relieverRecord: Attendance };
+      }
+    }
 
-    const isABM =
-      reliever.role?.toLowerCase().includes('assistant') ||
-      reliever.role?.toUpperCase() === 'ABM';
-
-    const relieverData: Attendance = {
-      id: relieverRecordId,
+    const index = this.fallbackRecords.findIndex((r) => r.id === absentRecordId);
+    if (index === -1) throw new NotFoundError('Absent record not found.');
+    const absent = this.fallbackRecords[index];
+    const updatedAbsent: Attendance = {
+      ...absent,
+      status: 'Absent',
+      checkIn: '--:--',
+      checkOut: '--:--',
+      relieverName: reliever.relieverName,
+      relieverPhone: reliever.relieverPhone,
+      relieverFromBranch: reliever.fromBranch,
+      notes: `Replaced by Reliever: ${reliever.relieverName} (from ${reliever.fromBranch})`,
+    };
+    const relieverRec: Attendance = {
+      id: generateDeterministicDocId(reliever.relieverName, reliever.date || absent.date),
+      employeeId: `REL-${Date.now().toString().slice(-4)}`,
       name: reliever.relieverName,
       employeeName: reliever.relieverName,
-      department: isABM ? 'ABM' : 'BM',
-      branch: reliever.toBranch,
-      date: reliever.date,
+      department: reliever.role === 'Assistant Branch Manager' ? 'ABM' : 'BM',
+      role: reliever.role || 'Reliever Staff',
+      branch: reliever.toBranch || absent.branch,
+      date: reliever.date || absent.date,
       checkIn: reliever.checkIn || '09:30',
       checkOut: reliever.checkOut || '18:30',
       status: 'Present',
-      role: isABM ? 'Assistant Branch Manager' : 'Branch Manager',
-      employeeId: relieverEmployeeId,
-      email: `${reliever.relieverName.toLowerCase().replace(/[^a-z0-9]/g, '')}@atticagold.com`,
-      notes: reliever.notes || `Covering duties for staff`,
       isReliever: true,
-      relieverPhone: reliever.relieverPhone || '',
+      coveringFor: absent.name,
       relieverFromBranch: reliever.fromBranch,
+      relieverPhone: reliever.relieverPhone,
       createdAt: new Date().toISOString(),
     };
-
-    if (isLive && db) {
-      const absentDocRef = doc(db, this.collectionName, absentRecordId);
-      const absentSnap = await getDoc(absentDocRef);
-      if (!absentSnap.exists()) {
-        throw new NotFoundError(`Absent record ${absentRecordId} not found`);
-      }
-      const absentData = absentSnap.data();
-      const absentStaffName = absentData.name || 'Absent Staff';
-      relieverData.coveringFor = absentStaffName;
-
-      // Mark the staff being relieved as Absent (on leave) with full reliever details
-      await updateDoc(absentDocRef, {
-        status: 'Absent',
-        relieverName: reliever.relieverName,
-        relieverPhone: reliever.relieverPhone || '',
-        relieverFromBranch: reliever.fromBranch,
-        notes: `On leave - Covered by Reliever ${reliever.relieverName}`,
-      });
-
-      // Save/update the reliever record (deterministic ID avoids duplicate rows)
-      const relieverDocRef = doc(db, this.collectionName, relieverRecordId);
-      await setDoc(relieverDocRef, {
-        ...relieverData,
-        createdAt: serverTimestamp(),
-      }, { merge: true });
-
-      // Automatically remove any previous home-branch record for this same person on this date
-      // so an employee is NEVER duplicated or shown 2 times in the system
-      try {
-        const q = query(
-          collection(db, this.collectionName),
-          where('date', '==', reliever.date)
-        );
-        const existingSnaps = await getDocs(q);
-        for (const d of existingSnaps.docs) {
-          const dData = d.data();
-          const dName = (dData.name || dData.employeeName || '').toLowerCase().trim();
-          if (
-            d.id !== relieverRecordId &&
-            d.id !== absentRecordId &&
-            dName === reliever.relieverName.toLowerCase().trim()
-          ) {
-            await deleteDoc(d.ref);
-          }
-        }
-      } catch (cleanErr) {
-        console.warn('Notice: Previous home branch cleanup check:', cleanErr);
-      }
-
-      return {
-        absentRecord: {
-          ...absentData,
-          id: absentRecordId,
-          status: 'Absent',
-          relieverName: reliever.relieverName,
-          relieverPhone: reliever.relieverPhone || '',
-          relieverFromBranch: reliever.fromBranch,
-          notes: `On leave - Covered by Reliever ${reliever.relieverName}`,
-        } as Attendance,
-        relieverRecord: relieverData,
-      };
-    } else {
-      // Local fallback mode
-      const idx = this.fallbackRecords.findIndex((r) => r.id === absentRecordId);
-      let coveringForName = 'Staff';
-      if (idx !== -1) {
-        coveringForName = this.fallbackRecords[idx].name;
-        this.fallbackRecords[idx] = {
-          ...this.fallbackRecords[idx],
-          status: 'Absent',
-          relieverName: reliever.relieverName,
-          relieverPhone: reliever.relieverPhone || '',
-          relieverFromBranch: reliever.fromBranch,
-          notes: `On leave - Covered by Reliever ${reliever.relieverName}`,
-        };
-      }
-      relieverData.coveringFor = coveringForName;
-
-      // Remove any previous record for this reliever on this date so they only appear once
-      this.fallbackRecords = this.fallbackRecords.filter(
-        (r) =>
-          !(
-            r.id !== absentRecordId &&
-            (r.name || r.employeeName || '').toLowerCase().trim() === reliever.relieverName.toLowerCase().trim() &&
-            r.date === reliever.date
-          )
-      );
-
-      this.fallbackRecords.unshift(relieverData);
-      this.notifyLocalListeners();
-
-      return {
-        absentRecord: idx !== -1 ? this.fallbackRecords[idx] : ({} as Attendance),
-        relieverRecord: relieverData,
-      };
-    }
+    this.fallbackRecords[index] = updatedAbsent;
+    this.fallbackRecords = [relieverRec, ...this.fallbackRecords];
+    this.notifyFallbackListeners();
+    return { absentRecord: updatedAbsent, relieverRecord: relieverRec };
   }
 
-  /**
-   * Searches records matching a query text.
-   */
-  async searchAttendance(query: string): Promise<Attendance[]> {
-    const records = await this.getAttendanceRecords();
-    return searchAttendance(records, query);
+  public async ensureRosterForDate(
+    targetDate: string
+  ): Promise<{ count: number; createdCount: number; totalRoster: number }> {
+    if (this.mysqlConfigured !== false) {
+      const res = await fetch('/api/attendance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'ensureRoster', date: targetDate }),
+      });
+      if (res.status !== 503 && res.ok) {
+        const body = (await res.json()) as { createdCount: number; totalRoster: number };
+        if (body.createdCount > 0) {
+          await this.refreshFromApi();
+        }
+        return { count: body.createdCount, ...body };
+      }
+    }
+
+    const roster = generateRosterForDate(targetDate);
+    let createdCount = 0;
+    for (const item of roster) {
+      if (!this.fallbackRecords.some((r) => r.date === targetDate && r.name === item.name)) {
+        this.fallbackRecords.push(item);
+        createdCount++;
+      }
+    }
+    if (createdCount > 0) this.notifyFallbackListeners();
+    return { count: createdCount, createdCount, totalRoster: roster.length };
+  }
+
+  public async resetUnverifiedToPending(targetDate: string): Promise<number> {
+    if (this.mysqlConfigured !== false) {
+      const res = await fetch('/api/attendance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'resetUnverified', date: targetDate }),
+      });
+      if (res.status !== 503 && res.ok) {
+        const body = (await res.json()) as { resetCount: number };
+        if (body.resetCount > 0) {
+          await this.refreshFromApi();
+        }
+        return body.resetCount;
+      }
+    }
+    return 0;
+  }
+
+  public async bulkImportAttendance(
+    records: Attendance[],
+    replaceExisting = true
+  ): Promise<{ count: number; importedCount: number; errorCount: number }> {
+    if (this.mysqlConfigured !== false) {
+      const res = await fetch('/api/attendance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'bulkImport', records, replaceExisting }),
+      });
+      if (res.status !== 503) {
+        const body = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(body.error || 'Bulk import failed');
+        await this.refreshFromApi();
+        const importedCount = body.importedCount ?? records.length;
+        return { count: importedCount, importedCount, errorCount: 0 };
+      }
+    }
+
+    this.fallbackRecords = [...records, ...this.fallbackRecords];
+    this.notifyFallbackListeners();
+    return { count: records.length, importedCount: records.length, errorCount: 0 };
+  }
+
+  public async seedFirestoreWithSampleData(): Promise<{
+    count: number;
+    insertedCount: number;
+    skippedCount: number;
+  }> {
+    if (this.mysqlConfigured !== false) {
+      const res = await fetch('/api/attendance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'seed' }),
+      });
+      if (res.status !== 503 && res.ok) {
+        const body = (await res.json()) as { insertedCount: number; skippedCount: number };
+        await this.refreshFromApi();
+        return { count: body.insertedCount, ...body };
+      }
+    }
+    return { count: 0, insertedCount: 0, skippedCount: INITIAL_ATTENDANCE_DATA.length };
+  }
+
+  public calculateStats(records: Attendance[], targetDate?: string): AttendanceStats {
+    return calculateAttendanceStats(records, targetDate);
+  }
+
+  public search(records: Attendance[], queryText: string): Attendance[] {
+    return searchAttendance(records, queryText);
   }
 }
 
 export const attendanceService = new AttendanceService();
-
-// Reusable individual exports
-export const assignReliever = (
-  absentRecordId: string,
-  reliever: RelieverDetails
-) => attendanceService.assignReliever(absentRecordId, reliever);
-
-// Reusable individual exports
-export const subscribeToAttendance = (
-  onUpdate: (records: Attendance[]) => void,
-  onError: (error: Error) => void
-) => attendanceService.subscribeToAttendance(onUpdate, onError);
-
-export const getAttendanceRecords = (filters?: Partial<AttendanceFiltersState>) =>
-  attendanceService.getAttendanceRecords(filters);
-
-export const getAttendanceById = (id: string) =>
-  attendanceService.getAttendanceById(id);
-
-export const createAttendance = (data: CreateAttendanceDTO) =>
-  attendanceService.createAttendance(data);
-
-export const updateAttendance = (id: string, data: UpdateAttendanceDTO) =>
-  attendanceService.updateAttendance(id, data);
-
-export const deleteAttendance = (id: string) =>
-  attendanceService.deleteAttendance(id);
-
-export const calculateAttendanceStatistics = (targetDate?: string) =>
-  attendanceService.calculateStatistics(targetDate);
-
-export const ensureRosterForDate = (targetDate: string) =>
-  attendanceService.ensureRosterForDate(targetDate);
-
-export const bulkImportAttendance = (records: Attendance[]) =>
-  attendanceService.bulkImportAttendance(records);
-
-export const resetUnverifiedToPending = (targetDate: string) =>
-  attendanceService.resetUnverifiedToPending(targetDate);

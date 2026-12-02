@@ -1,151 +1,98 @@
 import { NextRequest, NextResponse } from 'next/server';
-import {
-  attendanceService,
-  DuplicateAttendanceError,
-  NotFoundError,
-} from '@/lib/attendance/attendance-service';
-import { AttendanceValidationError } from '@/lib/attendance/attendance-validation';
+import { ensureTables, getPool, isMySqlConfigured, mapRowToAttendance, AttendanceRow } from '@/lib/db';
+import { formatToHHmm } from '@/lib/attendance/attendance-utils';
 
-interface RouteContext {
-  params: Promise<{ id: string }>;
-}
+export async function PATCH(
+  req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  if (!isMySqlConfigured()) {
+    return NextResponse.json({ error: 'DATABASE_URL not configured' }, { status: 503 });
+  }
 
-/**
- * GET /api/attendance/[id]
- * Retrieves a single attendance record by ID.
- */
-export async function GET(request: NextRequest, { params }: RouteContext) {
   try {
-    const { id } = await params;
-    const record = await attendanceService.getAttendanceById(id);
+    await ensureTables();
+    const { id } = await context.params;
+    const body = await req.json();
+    const pool = getPool();
 
-    if (!record) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: `Attendance record with ID "${id}" was not found`,
-        },
-        { status: 404 }
-      );
-    }
-
-    return NextResponse.json(
-      {
-        success: true,
-        data: record,
-      },
-      { status: 200 }
+    const [existingRows] = await pool.query<AttendanceRow[]>(
+      'SELECT * FROM attendance_records WHERE id = ?',
+      [id]
     );
-  } catch (error) {
-    const message = error instanceof Error ? error.message : 'Failed to retrieve attendance record';
+    if (!existingRows.length) {
+      return NextResponse.json({ error: 'Attendance record not found' }, { status: 404 });
+    }
+    const existing = existingRows[0];
+
+    const newStatus = body.status ?? existing.status;
+    const isAbsent = newStatus === 'Absent';
+    const checkIn = isAbsent
+      ? '--:--'
+      : body.checkIn !== undefined
+      ? formatToHHmm(body.checkIn)
+      : existing.check_in;
+    const checkOut = isAbsent
+      ? '--:--'
+      : body.checkOut !== undefined
+      ? formatToHHmm(body.checkOut)
+      : existing.check_out;
+
+    await pool.query(
+      `UPDATE attendance_records
+       SET name = ?, department = ?, role = ?, branch = ?, date = ?,
+           check_in = ?, check_out = ?, status = ?, notes = ?,
+           employee_id = ?, email = ?
+       WHERE id = ?`,
+      [
+        body.name ?? body.employeeName ?? existing.name,
+        body.department ?? existing.department,
+        body.role ?? existing.role,
+        body.branch ?? existing.branch,
+        body.date ?? existing.date,
+        checkIn,
+        checkOut,
+        newStatus,
+        body.notes ?? existing.notes,
+        body.employeeId ?? existing.employee_id,
+        body.email ?? existing.email,
+        id,
+      ]
+    );
+
+    const [updatedRows] = await pool.query<AttendanceRow[]>(
+      'SELECT * FROM attendance_records WHERE id = ?',
+      [id]
+    );
+    return NextResponse.json({ record: mapRowToAttendance(updatedRows[0]) });
+  } catch (err) {
+    console.error('MySQL PATCH /api/attendance/[id] error:', err);
     return NextResponse.json(
-      {
-        success: false,
-        error: message,
-      },
+      { error: err instanceof Error ? err.message : 'Update failed' },
       { status: 500 }
     );
   }
 }
 
-/**
- * PATCH /api/attendance/[id]
- * Updates an attendance record with validation and duplicate prevention.
- */
-export async function PATCH(request: NextRequest, { params }: RouteContext) {
+export async function DELETE(
+  _req: NextRequest,
+  context: { params: Promise<{ id: string }> }
+) {
+  if (!isMySqlConfigured()) {
+    return NextResponse.json({ error: 'DATABASE_URL not configured' }, { status: 503 });
+  }
+
   try {
-    const { id } = await params;
-    const body = await request.json();
-
-    const updated = await attendanceService.updateAttendance(id, body);
-
+    await ensureTables();
+    const { id } = await context.params;
+    const pool = getPool();
+    await pool.query('DELETE FROM attendance_records WHERE id = ?', [id]);
+    return NextResponse.json({ ok: true });
+  } catch (err) {
+    console.error('MySQL DELETE /api/attendance/[id] error:', err);
     return NextResponse.json(
-      {
-        success: true,
-        data: updated,
-        message: 'Attendance record updated successfully',
-      },
-      { status: 200 }
-    );
-  } catch (error) {
-    if (error instanceof NotFoundError) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: error.message,
-        },
-        { status: 404 }
-      );
-    }
-
-    if (error instanceof AttendanceValidationError) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: error.message,
-          errors: error.errors,
-        },
-        { status: 400 }
-      );
-    }
-
-    if (error instanceof DuplicateAttendanceError) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: error.message,
-          code: 'DUPLICATE_RECORD',
-        },
-        { status: 409 }
-      );
-    }
-
-    const message = error instanceof Error ? error.message : 'Failed to update attendance record';
-    return NextResponse.json(
-      {
-        success: false,
-        error: message,
-      },
+      { error: err instanceof Error ? err.message : 'Delete failed' },
       { status: 500 }
     );
   }
 }
-
-/**
- * DELETE /api/attendance/[id]
- * Deletes an attendance record by ID.
- */
-export async function DELETE(request: NextRequest, { params }: RouteContext) {
-  try {
-    const { id } = await params;
-    await attendanceService.deleteAttendance(id);
-
-    return NextResponse.json(
-      {
-        success: true,
-        message: `Attendance record "${id}" was deleted successfully`,
-      },
-      { status: 200 }
-    );
-  } catch (error) {
-    if (error instanceof NotFoundError) {
-      return NextResponse.json(
-        {
-          success: false,
-          error: error.message,
-        },
-        { status: 404 }
-      );
-    }
-
-    const message = error instanceof Error ? error.message : 'Failed to delete attendance record';
-    return NextResponse.json(
-      {
-        success: false,
-        error: message,
-      },
-      { status: 500 }
-    );
-  }
-}
-

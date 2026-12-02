@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef } from 'react';
 import {
   X,
   Upload,
@@ -26,34 +26,28 @@ import {
 interface ImportExcelModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onImportConfirm: (records: Attendance[], date: string) => Promise<void>;
+  onImportConfirm: (records: Attendance[], date: string, replaceExisting?: boolean) => Promise<void>;
   defaultDate: string;
 }
 
-export default function ImportExcelModal({
-  isOpen,
+function ImportExcelModalContent({
   onClose,
   onImportConfirm,
   defaultDate,
-}: ImportExcelModalProps) {
+}: {
+  onClose: () => void;
+  onImportConfirm: (records: Attendance[], targetDate: string, replaceExisting?: boolean) => Promise<void>;
+  defaultDate: string;
+}) {
   const [selectedDate, setSelectedDate] = useState<string>(defaultDate);
   const [isDragging, setIsDragging] = useState<boolean>(false);
   const [isParsing, setIsParsing] = useState<boolean>(false);
   const [isImporting, setIsImporting] = useState<boolean>(false);
+  const [replaceExisting, setReplaceExisting] = useState<boolean>(true);
   const [parsedData, setParsedData] = useState<ParsedAttendanceResult | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (isOpen) {
-      setSelectedDate(defaultDate);
-      setParsedData(null);
-      setErrorMessage(null);
-    }
-  }, [isOpen, defaultDate]);
-
-  if (!isOpen) return null;
 
   const handleFileProcess = async (file: File) => {
     setIsParsing(true);
@@ -109,15 +103,20 @@ export default function ImportExcelModal({
     if (!parsedData || parsedData.records.length === 0) return;
     setIsImporting(true);
     try {
-      // Ensure all parsed records use the chosen target date
-      const finalRecords = parsedData.records.map((r) => ({
-        ...r,
-        date: selectedDate,
-      }));
-      await onImportConfirm(finalRecords, selectedDate);
+      // Ensure all parsed records use the chosen target date and a clean date+branch-specific ID
+      const finalRecords = parsedData.records.map((r) => {
+        const cleanName = (r.name || r.employeeName || '').toLowerCase().replace(/[^a-z0-9]/g, '_');
+        const cleanBranch = (r.branch || 'branch').toLowerCase().replace(/[^a-z0-9]/g, '_');
+        return {
+          ...r,
+          id: `imp_${selectedDate}_${cleanName}_${cleanBranch}`,
+          date: selectedDate,
+        };
+      });
+      await onImportConfirm(finalRecords, selectedDate, replaceExisting);
       onClose();
     } catch (err) {
-      console.error('Import error:', err);
+      console.warn('Import error:', err);
       setErrorMessage(err instanceof Error ? err.message : 'Failed to save imported records.');
     } finally {
       setIsImporting(false);
@@ -161,29 +160,41 @@ export default function ImportExcelModal({
         {/* Body */}
         <div className="p-6 overflow-y-auto space-y-5 flex-1">
           {/* Target Date & Template Download Bar */}
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 bg-blue-50/60 rounded-xl border border-blue-100">
-            <div className="flex items-center gap-2">
-              <Calendar className="w-4 h-4 text-blue-600 shrink-0" />
-              <label htmlFor="import-date" className="text-xs font-semibold text-blue-900">
-                Target Date for Attendance:
-              </label>
-              <input
-                id="import-date"
-                type="date"
-                value={selectedDate}
-                onChange={(e) => setSelectedDate(e.target.value)}
-                className="px-2.5 py-1 text-xs font-medium bg-white border border-blue-200 rounded-md text-slate-800 shadow-2xs focus:outline-hidden focus:ring-2 focus:ring-blue-500 cursor-pointer"
-              />
+          <div className="p-3.5 bg-blue-50/60 rounded-xl border border-blue-100 space-y-2.5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <Calendar className="w-4 h-4 text-blue-600 shrink-0" />
+                <label htmlFor="import-date" className="text-xs font-semibold text-blue-900">
+                  Target Date for Attendance:
+                </label>
+                <input
+                  id="import-date"
+                  type="date"
+                  value={selectedDate}
+                  onChange={(e) => setSelectedDate(e.target.value)}
+                  className="px-2.5 py-1 text-xs font-medium bg-white border border-blue-200 rounded-md text-slate-800 shadow-2xs focus:outline-hidden focus:ring-2 focus:ring-blue-500 cursor-pointer"
+                />
+              </div>
+
+              <button
+                type="button"
+                onClick={handleDownloadTemplate}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 hover:text-blue-900 hover:underline cursor-pointer self-start sm:self-auto"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download Excel Template</span>
+              </button>
             </div>
 
-            <button
-              type="button"
-              onClick={handleDownloadTemplate}
-              className="inline-flex items-center gap-1.5 text-xs font-semibold text-blue-700 hover:text-blue-900 hover:underline cursor-pointer self-start sm:self-auto"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Download Excel Template</span>
-            </button>
+            <label className="flex items-center gap-2 text-xs text-blue-900 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={replaceExisting}
+                onChange={(e) => setReplaceExisting(e.target.checked)}
+                className="rounded border-blue-300 text-blue-600 focus:ring-blue-500 cursor-pointer"
+              />
+              <span>Replace existing records for this date (prevents duplicates if re-imported)</span>
+            </label>
           </div>
 
           {/* File Dropzone */}
@@ -403,5 +414,22 @@ export default function ImportExcelModal({
         </div>
       </div>
     </div>
+  );
+}
+
+export default function ImportExcelModal({
+  isOpen,
+  onClose,
+  onImportConfirm,
+  defaultDate,
+}: ImportExcelModalProps) {
+  if (!isOpen) return null;
+  return (
+    <ImportExcelModalContent
+      key={defaultDate}
+      onClose={onClose}
+      onImportConfirm={onImportConfirm}
+      defaultDate={defaultDate}
+    />
   );
 }

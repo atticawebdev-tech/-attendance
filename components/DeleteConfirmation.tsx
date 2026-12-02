@@ -75,10 +75,6 @@ export default function DeleteConfirmation({
 
               <div className="mt-3 p-3 bg-slate-50 rounded-lg border border-slate-100 text-xs text-slate-600 space-y-1">
                 <div className="flex justify-between">
-                  <span className="text-slate-500">Employee ID:</span>
-                  <span className="font-medium text-slate-700">{record.employeeId || 'N/A'}</span>
-                </div>
-                <div className="flex justify-between">
                   <span className="text-slate-500">Department:</span>
                   <span className="font-medium text-slate-700">{record.department}</span>
                 </div>

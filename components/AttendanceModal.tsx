@@ -94,6 +94,23 @@ function AttendanceModalContent({
   const [errors, setErrors] = useState<ValidationErrors>({});
   const [serverError, setServerError] = useState<string | null>(null);
 
+  const extraRoles = useMemo(() => {
+    const standard = new Set(['BM', 'ABM', 'Branch Manager', 'Assistant Branch Manager']);
+    return Array.from(new Set(departments.map((d) => String(d).trim()).filter((d) => d && !standard.has(d))));
+  }, [departments]);
+
+  const [isCustomRole, setIsCustomRole] = useState<boolean>(() => {
+    const dept = initialData?.department?.trim();
+    if (!dept) return false;
+    return dept !== 'BM' && dept !== 'ABM' && !departments.includes(dept);
+  });
+
+  const [isCustomBranch, setIsCustomBranch] = useState<boolean>(() => {
+    const br = initialData?.branch?.trim();
+    if (!br) return false;
+    return !branches.includes(br);
+  });
+
   // Autocomplete state for Employee Name
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [highlightedIndex, setHighlightedIndex] = useState(-1);
@@ -195,10 +212,13 @@ function AttendanceModalContent({
     setServerError(null);
 
     const isAbsent = formData.status === 'Absent';
+    const trimmedDept = formData.department.trim();
     const candidateData: AttendanceFormData = {
       ...formData,
       name: formData.name.trim(),
       employeeName: formData.name.trim(),
+      department: trimmedDept,
+      role: (formData.role || trimmedDept).trim(),
       checkIn: isAbsent ? '--:--' : formData.checkIn,
       checkOut: isAbsent ? '--:--' : formData.checkOut,
     };
@@ -361,30 +381,93 @@ function AttendanceModalContent({
 
         {/* Department & Branch Grid */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          {/* Department */}
+          {/* Department / Role */}
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Role / Designation <span className="text-rose-500">*</span>
-            </label>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="block text-xs font-semibold text-slate-700">
+                Role / Designation <span className="text-rose-500">*</span>
+              </label>
+              {isCustomRole && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsCustomRole(false);
+                    setFormData((prev) => ({
+                      ...prev,
+                      department: 'BM',
+                      role: 'Branch Manager',
+                    }));
+                    if (errors.department) setErrors({ ...errors, department: undefined });
+                  }}
+                  className="text-[11px] font-medium text-blue-600 hover:underline cursor-pointer"
+                >
+                  Choose from list
+                </button>
+              )}
+            </div>
             <div className="relative">
               <Building className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <select
-                value={formData.department}
-                disabled={isSubmitting}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  setFormData({
-                    ...formData,
-                    department: val,
-                    role: val === 'BM' ? 'Branch Manager' : 'Assistant Branch Manager',
-                  });
-                  if (errors.department) setErrors({ ...errors, department: undefined });
-                }}
-                className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-hidden focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all cursor-pointer disabled:bg-slate-50 font-medium"
-              >
-                <option value="BM">BM (Branch Manager)</option>
-                <option value="ABM">ABM (Assistant Branch Manager)</option>
-              </select>
+              {isCustomRole ? (
+                <input
+                  type="text"
+                  value={formData.department}
+                  disabled={isSubmitting}
+                  autoFocus
+                  placeholder="Enter any role (e.g. HR, Security)..."
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setFormData({
+                      ...formData,
+                      department: val,
+                      role: val,
+                    });
+                    if (errors.department) setErrors({ ...errors, department: undefined });
+                  }}
+                  className={`w-full pl-9 pr-3 py-2 text-sm bg-white border ${
+                    errors.department
+                      ? 'border-rose-400 focus:ring-rose-100'
+                      : 'border-slate-300 focus:border-blue-500 focus:ring-blue-100'
+                  } rounded-lg text-slate-800 placeholder-slate-400 focus:outline-hidden focus:ring-2 transition-all disabled:bg-slate-50 font-medium`}
+                />
+              ) : (
+                <select
+                  value={formData.department}
+                  disabled={isSubmitting}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === '__custom__') {
+                      setIsCustomRole(true);
+                      setFormData({
+                        ...formData,
+                        department: '',
+                        role: '',
+                      });
+                      return;
+                    }
+                    setFormData({
+                      ...formData,
+                      department: val,
+                      role:
+                        val === 'BM'
+                          ? 'Branch Manager'
+                          : val === 'ABM'
+                          ? 'Assistant Branch Manager'
+                          : val,
+                    });
+                    if (errors.department) setErrors({ ...errors, department: undefined });
+                  }}
+                  className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-hidden focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all cursor-pointer disabled:bg-slate-50 font-medium"
+                >
+                  <option value="BM">BM (Branch Manager)</option>
+                  <option value="ABM">ABM (Assistant Branch Manager)</option>
+                  {extraRoles.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                  <option value="__custom__">+ Add Custom Role...</option>
+                </select>
+              )}
             </div>
             {errors.department && (
               <p className="mt-1 text-xs text-rose-500 flex items-center gap-1">
@@ -396,26 +479,69 @@ function AttendanceModalContent({
 
           {/* Branch */}
           <div>
-            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
-              Branch / Location <span className="text-rose-500">*</span>
-            </label>
+            <div className="flex items-center justify-between mb-1.5">
+              <label className="block text-xs font-semibold text-slate-700">
+                Branch / Location <span className="text-rose-500">*</span>
+              </label>
+              {isCustomBranch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsCustomBranch(false);
+                    setFormData((prev) => ({
+                      ...prev,
+                      branch: branches[0] || 'Bannerghatta',
+                    }));
+                    if (errors.branch) setErrors({ ...errors, branch: undefined });
+                  }}
+                  className="text-[11px] font-medium text-blue-600 hover:underline cursor-pointer"
+                >
+                  Choose from list
+                </button>
+              )}
+            </div>
             <div className="relative">
               <MapPin className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <select
-                value={formData.branch}
-                disabled={isSubmitting}
-                onChange={(e) => {
-                  setFormData({ ...formData, branch: e.target.value });
-                  if (errors.branch) setErrors({ ...errors, branch: undefined });
-                }}
-                className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-hidden focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all cursor-pointer disabled:bg-slate-50"
-              >
-                {branches.map((br) => (
-                  <option key={br} value={br}>
-                    {br}
-                  </option>
-                ))}
-              </select>
+              {isCustomBranch ? (
+                <input
+                  type="text"
+                  value={formData.branch}
+                  disabled={isSubmitting}
+                  autoFocus
+                  placeholder="Enter branch / location..."
+                  onChange={(e) => {
+                    setFormData({ ...formData, branch: e.target.value });
+                    if (errors.branch) setErrors({ ...errors, branch: undefined });
+                  }}
+                  className={`w-full pl-9 pr-3 py-2 text-sm bg-white border ${
+                    errors.branch
+                      ? 'border-rose-400 focus:ring-rose-100'
+                      : 'border-slate-300 focus:border-blue-500 focus:ring-blue-100'
+                  } rounded-lg text-slate-800 placeholder-slate-400 focus:outline-hidden focus:ring-2 transition-all disabled:bg-slate-50`}
+                />
+              ) : (
+                <select
+                  value={formData.branch}
+                  disabled={isSubmitting}
+                  onChange={(e) => {
+                    if (e.target.value === '__custom_branch__') {
+                      setIsCustomBranch(true);
+                      setFormData({ ...formData, branch: '' });
+                      return;
+                    }
+                    setFormData({ ...formData, branch: e.target.value });
+                    if (errors.branch) setErrors({ ...errors, branch: undefined });
+                  }}
+                  className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-300 rounded-lg text-slate-800 focus:outline-hidden focus:border-blue-500 focus:ring-2 focus:ring-blue-100 transition-all cursor-pointer disabled:bg-slate-50"
+                >
+                  {branches.map((br) => (
+                    <option key={br} value={br}>
+                      {br}
+                    </option>
+                  ))}
+                  <option value="__custom_branch__">+ Add Custom Branch...</option>
+                </select>
+              )}
             </div>
             {errors.branch && (
               <p className="mt-1 text-xs text-rose-500 flex items-center gap-1">

@@ -115,7 +115,9 @@ export interface AttendanceFiltersState {
   department: string;
   branch: string;
   status: string;
-  date: string;
+  dateFrom: string;
+  dateTo: string;
+  date?: string;
 }
 
 export interface AttendanceFormData {
@@ -144,6 +146,7 @@ export interface AttendanceStats {
   lateToday: number;
   absentToday: number;
   halfDayToday: number;
+  pendingToday?: number;
   presentRate: number;
   lateRate: number;
   absentRate: number;

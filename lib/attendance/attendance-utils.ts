@@ -226,8 +226,14 @@ export function filterAttendanceRecords(
       return false;
     }
 
-    // 5. Date filter
-    if (filters.date && record.date !== filters.date) {
+    // 5. Date / Date Range filter
+    if (filters.dateFrom && record.date < filters.dateFrom) {
+      return false;
+    }
+    if (filters.dateTo && record.date > filters.dateTo) {
+      return false;
+    }
+    if (!filters.dateFrom && !filters.dateTo && filters.date && record.date !== filters.date) {
       return false;
     }
 
@@ -256,25 +262,36 @@ export function searchAttendance(records: Attendance[], query: string): Attendan
  */
 export function calculateAttendanceStats(
   allRecords: Attendance[],
-  targetDate?: string
+  dateFrom?: string,
+  dateTo?: string
 ): AttendanceStats {
-  const dateToUse = targetDate || '2026-11-20';
+  const dateToUse = dateFrom || dateTo || '2026-11-20';
 
-  // Context records for the specified date
-  const contextRecords = targetDate
-    ? allRecords.filter((r) => r.date === targetDate)
-    : allRecords;
+  // Context records for the specified date or date range
+  const contextRecords =
+    dateFrom || dateTo
+      ? allRecords.filter((r) => {
+          if (dateFrom && r.date < dateFrom) return false;
+          if (dateTo && r.date > dateTo) return false;
+          return true;
+        })
+      : allRecords;
 
   const totalInContext = contextRecords.length;
   const presentCount = contextRecords.filter((r) => r.status === 'Present').length;
   const lateCount = contextRecords.filter((r) => r.status === 'Late').length;
   const absentCount = contextRecords.filter((r) => r.status === 'Absent').length;
   const halfDayCount = contextRecords.filter((r) => r.status === 'Half-Day').length;
+  const pendingCount = contextRecords.filter((r) => r.status === 'Pending').length;
 
-  // Unique employee count within the active date context (normalized by name to avoid ID mismatches)
+  // Unique employee count within the active date context
   const uniqueEmployees = new Set(
     contextRecords
-      .map((r) => normalizeEmployeeName(r.name || r.employeeName || '') || r.employeeId)
+      .map(
+        (r) =>
+          (r.employeeId && r.employeeId.trim().toLowerCase()) ||
+          `${normalizeEmployeeName(r.name || r.employeeName || '')}_${(r.branch || '').trim().toLowerCase()}`
+      )
       .filter(Boolean)
   );
   const totalEmployeesCount = uniqueEmployees.size;
@@ -296,6 +313,7 @@ export function calculateAttendanceStats(
     lateToday: lateCount,
     absentToday: absentCount,
     halfDayToday: halfDayCount,
+    pendingToday: pendingCount,
     presentRate,
     lateRate,
     absentRate,

@@ -190,7 +190,7 @@ export function exportAttendanceToExcel(
   const relieverExportData =
     relieverRecords.length > 0
       ? relieverRecords.map((rec, index) => {
-          let relName = rec.isReliever
+          const relName = rec.isReliever
             ? rec.name || rec.employeeName
             : rec.relieverName || rec.name;
 
@@ -201,8 +201,8 @@ export function exportAttendanceToExcel(
             covFor = 'Branch Movement';
           }
 
-          let originBranch = rec.relieverFromBranch || 'N/A';
-          let operationType = rec.isReliever
+          const originBranch = rec.relieverFromBranch || 'N/A';
+          const operationType = rec.isReliever
             ? 'Reliever Deployed on Duty'
             : rec.relieverName
             ? 'Absent Staff Covered by Reliever'

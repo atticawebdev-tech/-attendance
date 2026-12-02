@@ -1355,10 +1355,10 @@ export function generateRosterForDate(targetDate: string): Attendance[] {
       role: emp.role,
       branch: emp.branch,
       date: targetDate,
-      checkIn: '--:--',
-      checkOut: '--:--',
-      status: 'Pending' as const,
-      notes: 'Pending attendance marking / Excel upload',
+      checkIn: '09:30',
+      checkOut: '18:30',
+      status: 'Present' as const,
+      notes: 'On-Duty regular hours',
       createdAt: `${targetDate}T04:00:00.000Z`,
     };
   });
